@@ -31,7 +31,7 @@ fn _inbox(req context)
   found = community.list_conversations(req)?
   t = context.t
   Ok(navigation.layout(context t.messages [
-    components.fold(t.new_conversation _start_form(t))
+    components.foldable(t.new_conversation _start_form(t))
     components.nothing(t found.items)
     ul({class: "plain"} found.items.map(fn(conversation) = _conversation_link(t me conversation)))
     components.older(t found.next {})

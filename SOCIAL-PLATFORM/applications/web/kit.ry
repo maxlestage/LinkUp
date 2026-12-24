@@ -18,7 +18,7 @@ fn of_request(req)
     here: req.path
     # Où revenir après la connexion : une adresse de formulaire ne se lit pas.
     back: if req.method == :get then req.path else "/feed/chronological"
-    t: i18n.words(i18n.wanted(req viewer))
+    t: i18n.texts_in(i18n.wanted(req viewer))
     unseen: match viewer
       Some(me) -> notifications.unseen(me)
       None -> 0

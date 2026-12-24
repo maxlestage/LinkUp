@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest (arm64) n'obtient parfois aucune machine et le job est annulé :
+        # Rythme et Facile sont publiés depuis macos-15-intel pour la même raison.
+        os: [ubuntu-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - name: Installer Rythme

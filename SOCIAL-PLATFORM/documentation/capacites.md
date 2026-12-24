@@ -43,7 +43,7 @@ Ce rapport décide de l'architecture : une capacité n'est utilisée que si elle
 | Plateforme | Serveur FACILE | Client |
 |---|---|---|
 | Linux | vérifié par la CI | navigateur |
-| macOS | vérifié par la CI | navigateur |
+| macOS | testé par la CI sur Mac Intel ; un programme existe pour Apple silicon, que la CI ne teste pas | navigateur |
 | Windows | pas de programme FACILE publié | navigateur |
 | iOS, Android | sans objet | navigateur, installable |
 

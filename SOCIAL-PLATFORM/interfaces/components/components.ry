@@ -82,7 +82,7 @@ fn comment_item(t comment) = li({class: "comment"} [
 fn nothing(t items) = if is_empty(items) then p({class: "muted"} t.empty) else ()
 
 ## Un contenu replié sous son titre.
-fn fold(caption contents) = h("details" {} [h("summary" {} caption) contents])
+fn foldable(caption contents) = h("details" {} [h("summary" {} caption) contents])
 
 ## Le lien vers la suite d'une liste. `kept` garde les autres mots de l'adresse.
 fn older(t next kept) = match next

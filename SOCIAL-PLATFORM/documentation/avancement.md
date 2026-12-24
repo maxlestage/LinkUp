@@ -6,7 +6,7 @@ des tests que la CI lance. Ce qui dépend d'une capacité absente est expliqué 
 
 | Phase | Fait | Pas encore fait |
 |---|---|---|
-| 1. Fondations | rapport de capacités, organisation en crates, API versionnée, migrations versionnées, CI sur Linux et macOS | files de tâches durables, stockage objet, applications natives |
+| 1. Fondations | rapport de capacités, organisation en crates, API versionnée, migrations versionnées, CI sur Linux et macOS (Intel) | files de tâches durables, stockage objet, applications natives |
 | 2. Identité | inscription par e-mail, vérification de l'adresse, récupération du compte, connexion, TOTP (FACILE), profils, abonnements, amis, blocages, confidentialité, notifications | téléphone, passkeys, photo de profil et couverture, liste des appareils, alerte de connexion inhabituelle, regroupement et plages horaires des notifications |
 | 3. Réseau social | publications, audiences, programmation, brouillons, commentaires, réactions, partages, citations, hashtags, recherche par mots, fils chronologique, abonnements, amis, vidéos, inspirations et communautés | fils « Pour toi », « Tendances » et « Professionnel », sondages, documents, listes personnalisées, modération préalable, autocomplétion et filtres de recherche ; dans l'éditeur : prévisualisation, mise en forme, retouche, découpage, sous-titres |
 | 4. Médias | photos et galeries sans leurs métadonnées, vidéos et sons servis tels quels, tableaux | stories, albums, encodage, diffusion adaptative, chapitres, playlists, reprise de lecture, lives, recherche visuelle |

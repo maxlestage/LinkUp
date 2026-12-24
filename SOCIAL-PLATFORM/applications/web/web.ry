@@ -32,7 +32,7 @@ fn _profile_path(req) = "/profiles/{req.params.handle}"
 
 ## La même page pour tous : c'est la seule que le navigateur garde hors ligne.
 fn landing(req)
-  t = i18n.words(i18n.asked(req))
+  t = i18n.texts_in(i18n.asked(req))
   page({title: t.landing_title description: t.landing_text lang: t.code theme: true css: ["/static/site.css"]} [
     main({class: "hero"} [
       h1(t.landing_title)
@@ -145,7 +145,7 @@ fn _pin_form(context me post)
   t = context.t
   mine = pins.of_profile(me) |> order_by(:name) |> db.all
   if is_empty(mine) then return p(a({href: "/boards"} t.new_board))
-  components.fold(t.pin form({class: "stack" method: "post" action: "/posts/{post.id}/pin"} [
+  components.foldable(t.pin form({class: "stack" method: "post" action: "/posts/{post.id}/pin"} [
     components.choice(t.board "board" mine.map(fn(board) = [board.public_id board.name]) "")
     components.text_input(t.note {name: "note" maxlength: 500})
     button(t.add)

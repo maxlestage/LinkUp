@@ -352,7 +352,8 @@ english = {
 ## Les langues proposées, avec le nom que chacune se donne.
 languages = [["fr" "Français"] ["en" "English"]]
 
-fn words(language) = if starts_with(lower(language) "en") then english else french
+## Les textes du site dans une langue ; le français quand elle n'est pas proposée.
+fn texts_in(language) = if starts_with(lower(language) "en") then english else french
 
 ## La langue que demande le navigateur.
 fn asked(req) = match req.header("accept-language")
@@ -374,6 +375,6 @@ test "chaque langue a tous les textes"
 end
 
 test "une langue inconnue donne le français"
-  assert_eq(words("en-GB").code "en")
-  assert_eq(words("de").code "fr")
+  assert_eq(texts_in("en-GB").code "en")
+  assert_eq(texts_in("de").code "fr")
 end

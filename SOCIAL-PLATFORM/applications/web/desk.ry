@@ -103,7 +103,7 @@ fn answer(req) = kit.finish(req _answered(req) "/moderation")
 
 # --- Les décisions qui me concernent ---
 
-fn _appeal_form(t decision) = components.fold(t.appeal form({class: "stack" method: "post" action: "/decisions/{decision.id}/appeal"} [
+fn _appeal_form(t decision) = components.foldable(t.appeal form({class: "stack" method: "post" action: "/decisions/{decision.id}/appeal"} [
   components.text_area(t.appeal_message {name: "message" rows: 4 required: true maxlength: 2000} "")
   button(t.send)
 ]))

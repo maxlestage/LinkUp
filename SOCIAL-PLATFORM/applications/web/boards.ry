@@ -30,7 +30,7 @@ fn _boards(req context)
   found = library.list_boards(req)?
   t = context.t
   Ok(navigation.layout(context t.boards [
-    components.fold(t.new_board _new_form(t))
+    components.foldable(t.new_board _new_form(t))
     components.nothing(t found.items)
     ul({class: "plain"} found.items.map(_board_line))
     components.older(t found.next {})
@@ -102,8 +102,8 @@ fn _board(req context)
   end
   Ok(navigation.layout(context board.name [
     (if found.board.about == "" then () else p({class: "written"} found.board.about))
-    (if fills then components.fold(t.web_link _link_form(t path)) else ())
-    (if owns then components.fold(t.settings _owner_forms(t path)) else ())
+    (if fills then components.foldable(t.web_link _link_form(t path)) else ())
+    (if owns then components.foldable(t.settings _owner_forms(t path)) else ())
     components.nothing(t found.items)
     found.items.map(fn(pin) = _pin(t path fills pin))
     components.older(t found.next {})
