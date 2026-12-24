@@ -1,0 +1,127 @@
+# La messagerie du site. Une conversation chiffrée de bout en bout ne s'y lit pas et
+# ne s'y écrit pas : le serveur n'en a que des enveloppes.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/navigation/navigation
+use ../../crates/api/community
+use ../../crates/core/core
+use ../../crates/messaging/messaging
+use ../../crates/profiles/profiles
+
+# Le nom d'une conversation : son titre, ou les personnes à qui l'on parle.
+fn _caption(t me conversation)
+  if conversation.title != "" then return conversation.title
+  others = conversation.people |> filter(fn(person) = person.id != me.public_id)
+  if is_empty(others) then t.someone else join(others.map(fn(person) = person.display_name) ", ")
+end
+
+# --- La liste ---
+
+fn _start_form(t) = form({class: "stack" method: "post" action: "/messages"} [
+  components.text_input(t.to {name: "to" required: true maxlength: 1000})
+  components.text_input(t.group_name {name: "title" maxlength: 80})
+  button(t.start)
+])
+
+fn _conversation_link(t me conversation) = li(a({href: "/messages/{conversation.id}"} _caption(t me conversation)))
+
+fn _inbox(req context)
+  me = profiles.mine(req)?
+  found = community.list_conversations(req)?
+  t = context.t
+  Ok(navigation.layout(context t.messages [
+    components.fold(t.new_conversation _start_form(t))
+    components.nothing(t found.items)
+    ul({class: "plain"} found.items.map(fn(conversation) = _conversation_link(t me conversation)))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_inbox(req) = kit.shown(req _inbox)
+
+# --- Commencer ---
+
+# « @grace, alan » donne ["grace" "alan"].
+fn _handles(text_written) = split(replace(replace(text_written "," " ") "@" "") " ") |> filter(fn(word) = word != "")
+
+fn _started(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  title = trim(kit.written(given "title"))
+  community.start_conversation(me {
+    to: _handles(kit.written(given "to"))
+    title: (if title == "" then None else title)
+  })
+end
+
+fn start(req) = match _started(req)
+  Ok(conversation) -> redirect("/messages/{conversation.public_id}")
+  Err(refusal) -> kit.refused(kit.of_request(req) refusal)
+end
+
+# --- Une conversation ---
+
+fn _erase_button(t me conversation message) = match message.author
+  None -> ()
+  author -> if author.id == me.public_id
+    then components.post_button("/messages/{conversation.id}/{message.id}/delete" t.delete)
+    else ()
+end
+
+fn _message(t me conversation message) = li([
+  match message.author
+    None -> strong(t.someone)
+    author -> components.person_link(author)
+  end
+  p({class: "written"} message.body)
+  _erase_button(t me conversation message)
+])
+
+fn _write_form(t conversation) = form({class: "stack" method: "post" action: "/messages/{conversation.id}"} [
+  components.text_area(t.message {name: "body" rows: 3 required: true maxlength: messaging.longest_body} "")
+  button(t.send)
+])
+
+fn _conversation(req context)
+  me = profiles.mine(req)?
+  conversation = messaging.conversation_view(messaging.mine(me req.params.id)?)
+  t = context.t
+  title = _caption(t me conversation)
+  if conversation.encrypted then return Ok(navigation.layout(context title p(t.encrypted) 200))
+  found = community.read_messages(req)?
+  Ok(navigation.layout(context title [
+    _write_form(t conversation)
+    components.nothing(t found.items)
+    ul({class: "plain"} found.items.map(fn(message) = _message(t me conversation message)))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_conversation(req) = kit.shown(req _conversation)
+
+fn _sent(req)
+  me = profiles.mine(req)?
+  conversation = messaging.mine(me req.params.id)?
+  if conversation.encrypted then return core.invalid("body" "doit être chiffré par une application")
+  messaging.send(me conversation {body: kit.written(req.form() "body")})
+end
+
+fn write_message(req) = kit.finish(req _sent(req) "/messages/{req.params.id}")
+
+fn _erased(req)
+  me = profiles.mine(req)?
+  message = messaging.written(me messaging.mine(me req.params.id)? req.params.message)?
+  core.deleted(messaging.erase(message))
+end
+
+fn erase_message(req) = kit.finish(req _erased(req) "/messages/{req.params.id}")
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_get("/messages" show_inbox)
+  |> on_post("/messages" start)
+  |> on_get("/messages/:id" show_conversation)
+  |> on_post("/messages/:id" write_message)
+  |> on_post("/messages/:id/:message/delete" erase_message)

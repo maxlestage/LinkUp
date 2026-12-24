@@ -1,0 +1,147 @@
+# social-moderation : signalements, décisions motivées, sanctions et recours.
+
+use ../core/core
+use ../profiles/profiles
+use ../posts/posts
+
+reasons = ["spam" "harassment" "hate" "violence" "sexual" "minors" "illegal" "fraud" "copyright" "other"]
+
+actions = ["none" "hide_post" "suspend" "ban"]
+
+reports = model("reports" {
+  public_id: field(:uuid {required: true unique: true})
+  reporter: belongs_to("profiles" {on_delete: :set_null})
+  target: belongs_to("profiles" {on_delete: :cascade})
+  post: belongs_to("posts" {on_delete: :set_null})
+  reason: field(:text {required: true one_of: reasons})
+  details: field(:text {default: "" max: 2000})
+  status: field(:text {default: "open" one_of: ["open" "closed"] index: true})
+})
+
+## Une décision garde son motif, son auteur et son recours : c'est l'historique de la modération.
+decisions = model("moderation_decisions" {
+  public_id: field(:uuid {required: true unique: true})
+  report: belongs_to("reports" {on_delete: :set_null})
+  moderator: belongs_to("profiles" {on_delete: :set_null})
+  target: belongs_to("profiles" {on_delete: :cascade})
+  post: belongs_to("posts" {on_delete: :set_null})
+  action: field(:text {required: true one_of: actions})
+  explanation: field(:text {required: true max: 2000})
+  ends_at: :datetime
+  revoked: field(:bool {default: false})
+  appeal: field(:text {default: "" max: 2000})
+  appeal_status: field(:text {default: "none" one_of: ["none" "open" "accepted" "rejected"]})
+})
+
+# --- Signaler ---
+
+## `post` est `Some(publication)` ou `None` pour signaler un compte.
+fn report(me target post fields)
+  if me.id == target.id then return core.invalid("target" "est votre propre compte")
+  reason = core.required_text(fields "reason" 20)?
+  db.insert(reports {
+    reporter_id: me.id
+    target_id: target.id
+    post_id: match post
+      Some(found) -> Some(found.id)
+      None -> None
+    end
+    reason: reason
+    details: unwrap_or(core.optional(fields "details") "")
+  })
+end
+
+fn open_reports() = reports |> where(:status "open")
+
+fn open_appeals() = decisions |> where(:appeal_status "open")
+
+# --- Décider ---
+
+fn _checked(report action ends_at)
+  if not contains(actions action) then return core.invalid("action" "est inconnue")
+  if action == "hide_post" and report.post_id == None then return core.invalid("action" "demande une publication")
+  if action == "suspend" and ends_at == None then return core.invalid("ends_at" "est obligatoire pour une suspension")
+  Ok(action)
+end
+
+## Décide d'un signalement : la décision, son effet et la clôture vont ensemble.
+fn decide(moderator report fields)
+  if report.status != "open" then return core.conflict("ce signalement est déjà traité")
+  ends_at = core.optional_instant(fields "ends_at")?
+  action = _checked(report core.required_text(fields "action" 20)? ends_at)?
+  explanation = core.required_text(fields "explanation" 2000)?
+  db.transaction(fn()
+    if action == "hide_post" then db.update(posts.rows report.post_id {hidden: true})?
+    db.update(reports report.id {status: "closed"})?
+    db.insert(decisions {
+      report_id: report.id
+      moderator_id: moderator.id
+      target_id: report.target_id
+      post_id: report.post_id
+      action: action
+      explanation: explanation
+      ends_at: ends_at
+    })
+  end)
+end
+
+## La sanction en cours d'un profil : `Some(décision)` ou `None`.
+fn sanction(profile) = decisions
+  |> where(:target_id profile.id)
+  |> where(:action :in ["suspend" "ban"])
+  |> where(:revoked false)
+  |> where_any([[:ends_at :is_null] [:ends_at ">" core.from_now(0)]])
+  |> db.first
+
+# --- Contester ---
+
+fn appeal(me decision fields)
+  if decision.target_id != me.id then return core.missing("décision")
+  if decision.appeal_status != "none" then return core.conflict("cette décision a déjà été contestée")
+  db.update(decisions decision.id {appeal: core.required_text(fields "message" 2000)? appeal_status: "open"})
+end
+
+## Un recours est examiné par une autre personne que celle qui a décidé.
+fn answer_appeal(moderator decision accepted)
+  if decision.appeal_status != "open" then return core.conflict("aucun recours n'est ouvert")
+  if decision.moderator_id == moderator.id then return core.forbidden("un autre modérateur doit examiner ce recours")
+  if not accepted then return db.update(decisions decision.id {appeal_status: "rejected"})
+  db.transaction(fn()
+    if decision.action == "hide_post" and decision.post_id != None then db.update(posts.rows decision.post_id {hidden: false})?
+    db.update(decisions decision.id {appeal_status: "accepted" revoked: true})
+  end)
+end
+
+# --- Montrer ---
+
+# Le contenu signalé, que la modération doit pouvoir lire même s'il n'est pas public.
+fn _reported_post(row)
+  if row.post_id == None then return None
+  match db.find(posts.rows row.post_id)
+    Some(post) -> {id: post.public_id title: core.or_empty(post.title) body: core.or_empty(post.body)}
+    None -> None
+  end
+end
+
+fn report_view(row) = {
+  id: row.public_id
+  reason: row.reason
+  details: core.or_empty(row.details)
+  status: row.status
+  created_at: row.created_at
+  post: _reported_post(row)
+  target: match db.find(profiles.rows row.target_id)
+    Some(target) -> profiles.summary_view(target)
+    None -> None
+  end
+}
+
+fn decision_view(row) = {
+  id: row.public_id
+  action: row.action
+  explanation: row.explanation
+  ends_at: row.ends_at
+  revoked: row.revoked
+  appeal_status: row.appeal_status
+  created_at: row.created_at
+}

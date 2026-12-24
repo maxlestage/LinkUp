@@ -1,0 +1,245 @@
+# social-media : les photos, les vidéos et les sons, et les fichiers qui les gardent.
+# Un fichier n'est servi qu'aux personnes qui voient sa publication. Tant qu'il
+# n'appartient à aucune publication, seul son propriétaire le voit.
+
+use ../core/core
+use ../profiles/profiles
+use ../posts/posts
+use cleaning
+
+## Le plus gros fichier accepté, en octets.
+largest_file = 50000000
+
+## La plus grosse photo : elle est relue en mémoire pour retirer ses métadonnées.
+largest_photo = 8000000
+
+most_per_post = 10
+
+rows = model("media" {
+  public_id: field(:uuid {required: true unique: true})
+  owner: belongs_to("profiles" {on_delete: :cascade})
+  post: belongs_to("posts" {on_delete: :cascade})
+  kind: field(:text {required: true one_of: ["photo" "video" "audio"]})
+  content_type: field(:text {required: true max: 40})
+  size: field(:int {required: true min: 1})
+  path: field(:text {max: 200})
+  alt: field(:text {default: "" max: 1000})
+  position: field(:int {default: 0})
+})
+
+## Les octets d'une photo nettoyée. Ils ont leur table : montrer un fil ne les lit pas.
+## Une vidéo ou un son est un fichier du disque, que nomme `path`.
+contents = model("media_contents" {
+  media: belongs_to("media" {on_delete: :cascade})
+  octets: field(:binary {required: true})
+} {unique: [[:media]]})
+
+## Les types acceptés, et eux seuls. Le SVG est exclu : il peut contenir un script.
+fn known_format(content_type) = match lower(content_type)
+  "image/jpeg" -> Some({kind: "photo" extension: "jpg"})
+  "image/png" -> Some({kind: "photo" extension: "png"})
+  "image/webp" -> Some({kind: "photo" extension: "webp"})
+  "image/gif" -> Some({kind: "photo" extension: "gif"})
+  "video/mp4" -> Some({kind: "video" extension: "mp4"})
+  "video/webm" -> Some({kind: "video" extension: "webm"})
+  "audio/mpeg" -> Some({kind: "audio" extension: "mp3"})
+  "audio/ogg" -> Some({kind: "audio" extension: "ogg"})
+  _ -> None
+end
+
+# --- Recevoir ---
+
+## Garde un fichier reçu, sous un nom tiré au hasard : celui du visiteur n'est jamais utilisé.
+fn store(me file alt) = match known_format(file.content_type)
+  None -> Err({status: 415 error: "ce type de fichier n'est pas accepté"})
+  Some(known) -> do
+    if file.size == 0 then return core.invalid("file" "est vide")
+    if known.kind == "photo" then _store_photo(me file alt) else _store_file(me file alt known)
+  end
+end
+
+# Une photo est gardée sans ses métadonnées : ni position, ni date, ni appareil.
+fn _store_photo(me file alt)
+  if file.size > largest_photo then return Err({status: 413 error: "une photo ne peut pas dépasser 8 Mo"})
+  octets = cleaning.clean(file.content_type file.bytes())?
+  db.transaction(fn()
+    row = db.insert(rows {
+      owner_id: me.id
+      kind: "photo"
+      content_type: lower(file.content_type)
+      size: len(octets)
+      alt: alt
+    })?
+    db.insert(contents {media_id: row.id octets: octets})?
+    Ok(row)
+  end)
+end
+
+# Une vidéo est trop lourde pour être réécrite : celle qui dit où elle a été filmée est refusée.
+fn _store_file(me file alt known)
+  if known.extension == "mp4" and cleaning.tells_place(file.body()) then return core.invalid("file" "contient le lieu où la vidéo a été filmée : retirez-le avant de l'envoyer")
+  path = file.save("uploads/{uuid()}.{known.extension}")?
+  db.insert(rows {
+    owner_id: me.id
+    kind: known.kind
+    content_type: lower(file.content_type)
+    size: file.size
+    path: path
+    alt: alt
+  })
+end
+
+## Un média de `me` qui n'appartient encore à aucune publication.
+fn _free(me public_id)
+  found = core.by_public_id(rows public_id "média")?
+  if found.owner_id != me.id then return core.missing("média")
+  if found.post_id == None then Ok(found) else core.conflict("ce média appartient déjà à une publication")
+end
+
+## Les médias demandés pour une publication : `Ok(médias)`, dans l'ordre donné.
+fn chosen(me ids)
+  if type_of(ids) != "List" then return core.invalid("media" "doit être une liste")
+  if len(ids) > most_per_post then return core.invalid("media" "contient au plus {most_per_post} médias")
+  if len(unique(ids)) != len(ids) then return core.invalid("media" "contient deux fois le même média")
+  all_ok(ids.map(fn(id) = _free(me id)))
+end
+
+## Une publication photo a une photo, une publication vidéo a une vidéo.
+fn fits(kind found) = match kind
+  "photo" -> len(found) == 1 and _all_of(found "photo")
+  "gallery" -> not is_empty(found) and _all_of(found "photo")
+  "short_video" -> len(found) == 1 and _all_of(found "video")
+  "long_video" -> len(found) == 1 and _all_of(found "video")
+  "audio" -> len(found) == 1 and _all_of(found "audio")
+  _ -> true
+end
+
+fn _all_of(found kind) = all(found fn(row) = row.kind == kind)
+
+fn attach(post found)
+  position = 0
+  for row in found do
+    db.update(rows row.id {post_id: post.id position: position})?
+    position += 1
+  end
+  Ok(true)
+end
+
+## Publie avec ses médias : la publication et ses liens sont écrits ensemble, ou pas du tout.
+fn publish(me fields ids quoted_id)
+  found = chosen(me ids)?
+  kind = unwrap_or(core.optional(fields "kind") "text")
+  if not fits(kind found) then return core.invalid("media" "ne correspond pas à la sorte de la publication")
+  db.transaction(fn()
+    post = posts.create(me fields quoted_id)?
+    attach(post found)?
+    Ok(post)
+  end)
+end
+
+## Garde plusieurs fichiers, ou aucun : un refus efface ceux déjà gardés.
+fn store_all(me files alt)
+  kept = []
+  for file in files do
+    stored = store(me file alt)
+    if is_err(stored) then discard(kept)
+    kept = push(kept stored?)
+  end
+  Ok(kept)
+end
+
+## Oublie des médias qui n'ont pas pu être publiés, lignes et fichiers.
+fn discard(found)
+  for row in found do
+    db.delete(rows row.id)
+  end
+  erase_files(_paths(found))
+end
+
+## La sorte de publication qui convient à ces médias.
+fn kind_of(found long)
+  if is_empty(found) then return "text"
+  if len(found) == 1 and _all_of(found "photo") then return "photo"
+  if _all_of(found "photo") then return "gallery"
+  if len(found) > 1 then return "mixed"
+  if _all_of(found "audio") then return "audio"
+  if long then "long_video" else "short_video"
+end
+
+# --- Montrer ---
+
+fn of_post(post) = rows |> where(:post_id post.id) |> order_by(:position) |> db.all
+
+## Un média que `viewer` peut voir. Les autres se présentent comme absents.
+fn seen(viewer public_id)
+  found = core.by_public_id(rows public_id "média")?
+  mine = match viewer
+    Some(me) -> found.owner_id == me.id
+    None -> false
+  end
+  if mine then return Ok(found)
+  if found.post_id == None then return core.missing("média")
+  match db.find(posts.rows found.post_id)
+    Some(post) -> do
+      author = posts.author_of(post)?
+      if posts.can_see(viewer post author) then Ok(found) else core.missing("média")
+    end
+    None -> core.missing("média")
+  end
+end
+
+fn view(row) = {
+  id: row.public_id
+  kind: row.kind
+  content_type: row.content_type
+  size: row.size
+  alt: core.or_empty(row.alt)
+  url: "/api/v1/media/{row.public_id}"
+}
+
+## Les octets d'une photo : `Some(octets)`, ou `None` pour un fichier du disque.
+fn octets_of(row) = match contents |> where(:media_id row.id) |> db.first
+  Some(kept) -> Some(kept.octets)
+  None -> None
+end
+
+# --- Effacer ---
+
+# Les fichiers du disque de ces médias : une photo n'en a pas.
+fn _paths(found) = found |> map(fn(row) = row.path) |> filter(fn(path) = path != None)
+
+fn paths_of_profile(me) = _paths(rows |> where(:owner_id me.id) |> db.all)
+
+fn paths_of_post(post) = _paths(of_post(post))
+
+## Retire des fichiers du disque, une fois leurs lignes supprimées. Un fichier
+## déjà absent n'est pas une erreur.
+fn erase_files(paths)
+  for path in paths do
+    delete_file(path)
+  end
+  Ok(len(paths))
+end
+
+test "seuls les types connus sont acceptés"
+  assert_eq(known_format("IMAGE/PNG") Some({kind: "photo" extension: "png"}))
+  assert_eq(known_format("image/svg+xml") None)
+  assert_eq(known_format("text/html") None)
+end
+
+test "la sorte d'une publication vient de ses médias"
+  assert_eq(kind_of([] false) "text")
+  assert_eq(kind_of([{kind: "photo"}] false) "photo")
+  assert_eq(kind_of([{kind: "photo"} {kind: "photo"}] false) "gallery")
+  assert_eq(kind_of([{kind: "photo"} {kind: "video"}] false) "mixed")
+  assert_eq(kind_of([{kind: "video"}] false) "short_video")
+  assert_eq(kind_of([{kind: "video"}] true) "long_video")
+  assert_eq(kind_of([{kind: "audio"}] false) "audio")
+end
+
+test "une publication vidéo demande une vidéo"
+  assert(fits("short_video" [{kind: "video"}]) "une vidéo")
+  assert(not fits("short_video" [{kind: "photo"}]) "une photo")
+  assert(not fits("long_video" []) "rien")
+  assert(fits("text" []) "un texte n'a besoin de rien")
+end

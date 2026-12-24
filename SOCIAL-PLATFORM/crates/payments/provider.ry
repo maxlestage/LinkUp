@@ -1,0 +1,21 @@
+# Le prestataire de paiement, vu d'ici : un secret partagé, l'adresse de sa page de
+# paiement, et une fonction qui lui demande un remboursement. En changer ne touche
+# aucune autre crate.
+
+use ../core/signing
+
+## Le prestataire configuré : `Some({secret checkout_url send_refund})`. Il faut les
+## trois variables ; sans elles, `None`, et l'application n'a aucune route de paiement.
+fn from_env() = match [env("PAYMENT_SECRET") env("PAYMENT_CHECKOUT_URL") env("PAYMENT_REFUND_URL")]
+  [Some(secret) Some(checkout_url) Some(refund_url)] -> Some({
+    secret: secret
+    checkout_url: checkout_url
+    send_refund: fn(payment) = _send_refund(refund_url secret payment)
+  })
+  _ -> None
+end
+
+fn _send_refund(url secret payment)
+  body = to_json({payment: payment.public_id amount: payment.amount currency: payment.currency})
+  http_post(url body signing.signed_headers(secret body))
+end

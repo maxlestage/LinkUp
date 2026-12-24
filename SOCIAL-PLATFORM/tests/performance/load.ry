@@ -1,0 +1,28 @@
+# Mesure de charge reproductible, contre un serveur déjà lancé :
+#   rythme tests/performance/load.ry http://localhost:3000
+# Elle envoie 200 lectures par groupes de 10, sous la limite de 300 requêtes par
+# minute et par adresse du bouclier, et échoue au-delà de l'objectif de l'API.
+
+base = unwrap_or(first(args()) "http://localhost:3000")
+
+## Le 95e centile visé pour une lecture simple, en millisecondes.
+target_ms = 300
+
+async fn timed(url)
+  start = time()
+  answer = http_get(url)
+  {ms: (time() - start) * 1000 ok: is_ok(answer)}
+end
+
+results = []
+for turn in 1..20 do
+  results = results + await_all(map(1..10 fn(n) = timed("{base}/api/v1/feed/chronological")))
+end
+
+failures = count(results fn(result) = not result.ok)
+p95 = percentile(map(results fn(result) = result.ms) 95)
+
+print("requêtes : {len(results)}, échecs : {failures}, p95 : {p95} ms")
+
+if failures > 0 then fail("{failures} requêtes ont échoué")
+if p95 > target_ms then fail("le p95 dépasse {target_ms} ms")

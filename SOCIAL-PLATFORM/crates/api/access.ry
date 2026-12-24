@@ -1,0 +1,36 @@
+# social-api, cinquième partie : l'adresse e-mail du compte et sa vérification.
+
+use ../core/core
+use ../identity/identity
+
+fn show_identity(req)
+  user = core.current_user(req)?
+  Ok({email: user.email state: identity.email_state(user)})
+end
+
+## Envoie un lien à la personne connectée. Sans fournisseur d'e-mails, l'erreur est 503.
+fn ask_link(mailer req)
+  user = core.current_user(req)?
+  match mailer
+    Some(configured) -> identity.send_link(configured user)
+    None -> Err({status: 503 error: "l'envoi d'e-mails n'est pas configuré"})
+  end
+end
+
+fn _request(mailer req)
+  ask_link(mailer req)?
+  json({state: "sent"} 202)
+end
+
+fn _confirm(req)
+  token = core.required_text(core.read_object(req)? "token" 40)?
+  identity.confirm_email(token)?
+  Ok({state: "verified"})
+end
+
+# --- Les routes ---
+
+fn routes(application mailer) = application
+  |> on_get("/api/v1/identity" show_identity)
+  |> on_post("/api/v1/identity/verification" fn(req) = _request(mailer req))
+  |> on_put("/api/v1/identity/verification" _confirm)

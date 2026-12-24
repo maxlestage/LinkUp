@@ -1,0 +1,229 @@
+# Les communautés du site : les trouver, y entrer, y publier, les modérer. Un bouton
+# n'est montré qu'à qui peut s'en servir ; social-groups vérifie chaque action.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/navigation/navigation
+use ../../crates/api/community
+use ../../crates/groups/groups
+use ../../crates/profiles/profiles
+
+fn _path(req) = "/groups/{req.params.id}"
+
+fn _members_path(req) = "/groups/{req.params.id}/members"
+
+fn _can(viewer group action) = match viewer
+  Some(me) -> groups.allows(group me action)
+  None -> false
+end
+
+# --- La liste et la recherche ---
+
+fn _new_form(t) = form({class: "stack" method: "post" action: "/groups"} [
+  components.text_input(t.name {name: "name" required: true maxlength: 80})
+  components.text_area(t.about {name: "about" rows: 3 maxlength: 2000} "")
+  components.text_area(t.rules {name: "rules" rows: 4 maxlength: 5000} "")
+  components.choice(t.visibility "visibility" entries(t.visibilities) "public")
+  button(t.new_group)
+])
+
+fn _group_line(group) = li([
+  a({href: "/groups/{group.id}"} group.name)
+  p({class: "muted"} group.about)
+])
+
+fn _found(req words) = if words == "" then community.list_groups(req) else community.search_groups(req)
+
+fn _groups(req context)
+  t = context.t
+  words = trim(kit.written(req.query "q"))
+  found = _found(req words)?
+  kept = if words == "" then {} else {q: words}
+  Ok(navigation.layout(context t.groups [
+    form({class: "stack" method: "get" action: "/groups"} [
+      components.text_input(t.find_group {name: "q" type: "search" value: words required: true minlength: 2 maxlength: 100})
+      button(t.search)
+    ])
+    components.fold(t.new_group _new_form(t))
+    components.nothing(t found.items)
+    ul({class: "plain"} found.items.map(_group_line))
+    components.older(t found.next kept)
+  ] 200))
+end
+
+fn show_groups(req) = kit.shown(req _groups)
+
+fn _created(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  groups.create(me {
+    name: kit.written(given "name")
+    about: kit.written(given "about")
+    rules: kit.written(given "rules")
+    visibility: unwrap_or(get(given "visibility") "public")
+  })
+end
+
+fn create_group(req) = match _created(req)
+  Ok(group) -> redirect("/groups/{group.public_id}")
+  Err(refusal) -> kit.refused(kit.of_request(req) refusal)
+end
+
+# --- Une communauté ---
+
+fn _status(viewer group) = match viewer
+  None -> "none"
+  Some(me) -> match groups.membership(group me)
+    Some(link) -> link.status
+    None -> "none"
+  end
+end
+
+# Entrer, sortir, ou se connecter d'abord.
+fn _entry(context group path)
+  t = context.t
+  if not is_some(context.viewer) then return a({class: "button" href: "/login?next={context.here}"} t.log_in)
+  match _status(context.viewer group)
+    "active" -> components.post_button("{path}/leave" t.leave_group)
+    "requested" -> [p(t.requested) components.post_button("{path}/leave" t.cancel_request)]
+    "banned" -> ()
+    _ -> components.post_button("{path}/enter" t.enter_group)
+  end
+end
+
+fn _post(t moderates path post) = [
+  components.post_card(t post)
+  (if moderates then components.post_button("{path}/posts/{post.id}/withdraw" t.withdraw) else ())
+]
+
+fn _group(req context)
+  t = context.t
+  group = groups.seen(context.viewer req.params.id)?
+  found = community.group_posts(req)?
+  path = "/groups/{group.public_id}"
+  moderates = _can(context.viewer group "moderate")
+  shown = groups.view(group)
+  Ok(navigation.layout(context shown.name [
+    (if shown.about == "" then () else p({class: "written"} shown.about))
+    (if shown.rules == "" then () else components.fold(t.rules p({class: "written"} shown.rules)))
+    div({class: "row"} [
+      _entry(context group path)
+      (if _can(context.viewer group "post") then a({class: "button" href: "/new?community={group.public_id}"} t.publish_here) else ())
+      (if groups.can_read(context.viewer group) then a({class: "button ghost" href: "{path}/members"} t.members) else ())
+    ])
+    h2(t.posts)
+    components.nothing(t found.items)
+    found.items.map(fn(post) = _post(t moderates path post))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_group(req) = kit.shown(req _group)
+
+fn enter_group(req) = kit.finish(req community.enter_group(req) _path(req))
+
+# Une communauté sur invitation ne se montre plus à qui l'a quittée.
+fn leave_group(req) = kit.finish(req community.quit_group(req) "/groups")
+
+fn withdraw_post(req) = kit.finish(req community.withdraw_post(req) _path(req))
+
+# --- Les membres ---
+
+fn _standing(t link)
+  role = unwrap_or(get(t.roles link.role) link.role)
+  status = unwrap_or(get(t.statuses link.status) "")
+  if status == "" then " · {role}" else " · {status}"
+end
+
+# Le rôle de propriétaire ne se donne pas : il se transmet.
+fn _role_form(t path link) = form({class: "row" method: "post" action: "{path}/role"} [
+  components.choice(t.role "role" (entries(t.roles) |> filter(fn(pair) = pair[0] != "owner")) link.role)
+  button({class: "ghost"} t.change)
+])
+
+fn _member_actions(t powers path link)
+  if not powers.moderates then return ()
+  if link.role == "owner" then return ()
+  if link.status == "banned" then return components.post_button("{path}/unban" t.unban)
+  div({class: "row"} [
+    (if link.status == "requested" then components.post_button("{path}/accept" t.accept_member) else ())
+    (if powers.manages and link.status == "active" then _role_form(t path link) else ())
+    components.post_button("{path}/ban" t.ban)
+    (if powers.owns and link.status == "active" then components.post_button("{path}/transfer" t.transfer) else ())
+  ])
+end
+
+fn _member(t powers path link) = match link.person
+  None -> ()
+  person -> li([
+    components.person_link(person)
+    span({class: "muted"} _standing(t link))
+    _member_actions(t powers "{path}/{person.handle}" link)
+  ])
+end
+
+fn _invite_form(t path) = form({class: "stack" method: "post" action: path} [
+  components.text_input(t.invite {name: "handle" required: true maxlength: 31})
+  button(t.send)
+])
+
+fn _members(req context)
+  t = context.t
+  group = groups.seen(context.viewer req.params.id)?
+  found = community.list_members(req)?
+  path = _members_path(req)
+  powers = {
+    moderates: _can(context.viewer group "moderate")
+    manages: _can(context.viewer group "manage")
+    owns: _can(context.viewer group "own")
+  }
+  Ok(navigation.layout(context "{group.name} : {t.members}" [
+    p(a({href: _path(req)} group.name))
+    (if powers.moderates then _invite_form(t path) else ())
+    ul({class: "plain"} found.items.map(fn(link) = _member(t powers path link)))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_members(req) = kit.shown(req _members)
+
+fn _invited(req)
+  me = profiles.mine(req)?
+  handle = trim(replace(kit.written(req.form() "handle") "@" ""))
+  community.invite_to(me req.params.id handle)
+end
+
+fn invite_member(req) = kit.finish(req _invited(req) _members_path(req))
+
+fn accept_member(req) = kit.finish(req community.invite_member(req) _members_path(req))
+
+fn _role_changed(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  groups.set_role(me group profiles.by_handle(req.params.handle)? kit.written(req.form() "role"))
+end
+
+fn change_role(req) = kit.finish(req _role_changed(req) _members_path(req))
+
+fn ban_member(req) = kit.finish(req community.ban_member(req) _members_path(req))
+
+fn unban_member(req) = kit.finish(req community.unban_member(req) _members_path(req))
+
+fn transfer_group(req) = kit.finish(req community.transfer_group(req) _members_path(req))
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_get("/groups" show_groups)
+  |> on_post("/groups" create_group)
+  |> on_get("/groups/:id" show_group)
+  |> on_post("/groups/:id/enter" enter_group)
+  |> on_post("/groups/:id/leave" leave_group)
+  |> on_post("/groups/:id/posts/:post/withdraw" withdraw_post)
+  |> on_get("/groups/:id/members" show_members)
+  |> on_post("/groups/:id/members" invite_member)
+  |> on_post("/groups/:id/members/:handle/accept" accept_member)
+  |> on_post("/groups/:id/members/:handle/role" change_role)
+  |> on_post("/groups/:id/members/:handle/ban" ban_member)
+  |> on_post("/groups/:id/members/:handle/unban" unban_member)
+  |> on_post("/groups/:id/members/:handle/transfer" transfer_group)

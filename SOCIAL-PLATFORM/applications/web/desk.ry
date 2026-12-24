@@ -1,0 +1,151 @@
+# Le bureau de la modération, réservé aux administrateurs, et la page où chacun lit
+# et conteste les décisions qui le concernent.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/navigation/navigation
+use ../../crates/api/community
+use ../../crates/core/core
+use ../../crates/media/media
+use ../../crates/messaging/messaging
+use ../../crates/moderation/moderation
+use ../../crates/posts/posts
+use ../../crates/profiles/profiles
+
+# --- Les chiffres ---
+
+fn _number(caption value) = div({class: "card"} [strong([value]) p({class: "muted"} caption)])
+
+fn _numbers(t) = div({class: "grid"} [
+  _number(t.numbers.users db.count(auth.users))
+  _number(t.numbers.posts db.count(posts.rows))
+  _number(t.numbers.messages db.count(messaging.messages))
+  _number(t.numbers.reports db.count(moderation.open_reports()))
+  _number(t.numbers.storage unwrap_or(db.sum(media.rows :size) 0))
+])
+
+# --- Les signalements ---
+
+fn _target(t person) = match person
+  None -> strong(t.someone)
+  found -> components.person_link(found)
+end
+
+fn _content(post) = match post
+  None -> ()
+  found -> h("blockquote" {} [strong(found.title) p({class: "written"} found.body)])
+end
+
+fn _report(t report) = article({class: "card post"} [
+  p([strong(unwrap_or(get(t.reasons report.reason) report.reason)) span(" · ") _target(t report.target)])
+  p({class: "written"} report.details)
+  _content(report.post)
+  form({class: "stack" method: "post" action: "/moderation/reports/{report.id}"} [
+    components.choice(t.action "action" entries(t.actions) "none")
+    components.choice(t.duration "days" t.durations "7")
+    components.text_area(t.explanation {name: "explanation" rows: 3 required: true maxlength: 2000} "")
+    button(t.decide)
+  ])
+])
+
+# --- Les recours ---
+
+fn _appeal(t decision) = article({class: "card post"} [
+  p([strong(unwrap_or(get(t.actions decision.action) decision.action)) span(" · {decision.explanation}")])
+  p({class: "written"} decision.appeal)
+  form({class: "row" method: "post" action: "/moderation/appeals/{decision.public_id}"} [
+    button({name: "accepted" value: "yes"} t.restore)
+    button({class: "ghost" name: "accepted" value: "no"} t.uphold)
+  ])
+])
+
+fn _desk(req context)
+  # `list_reports` refuse toute personne qui n'est pas administratrice.
+  found = community.list_reports(req)?
+  appeals = moderation.open_appeals() |> order_by(:id) |> limit(core.max_page_size) |> db.all
+  t = context.t
+  Ok(navigation.layout(context t.moderation [
+    _numbers(t)
+    h2(t.open_reports)
+    components.nothing(t found.items)
+    found.items.map(fn(report) = _report(t report))
+    components.older(t found.next {})
+    h2(t.open_appeals)
+    components.nothing(t appeals)
+    appeals.map(fn(decision) = _appeal(t decision))
+  ] 200))
+end
+
+fn show_desk(req) = kit.shown(req _desk)
+
+fn _decided(req)
+  moderator = community.moderator_of(req)?
+  report = core.by_public_id(moderation.reports req.params.id "signalement")?
+  given = req.form()
+  action = kit.written(given "action")
+  days = constrain(unwrap_or(parse_int(kit.written(given "days")) 7) 1 365)
+  moderation.decide(moderator report {
+    action: action
+    explanation: kit.written(given "explanation")
+    ends_at: (if action == "suspend" then core.from_now(days * 86400) else None)
+  })
+end
+
+fn decide(req) = kit.finish(req _decided(req) "/moderation")
+
+fn _answered(req)
+  moderator = community.moderator_of(req)?
+  decision = core.by_public_id(moderation.decisions req.params.id "décision")?
+  moderation.answer_appeal(moderator decision (kit.written(req.form() "accepted") == "yes"))
+end
+
+fn answer(req) = kit.finish(req _answered(req) "/moderation")
+
+# --- Les décisions qui me concernent ---
+
+fn _appeal_form(t decision) = components.fold(t.appeal form({class: "stack" method: "post" action: "/decisions/{decision.id}/appeal"} [
+  components.text_area(t.appeal_message {name: "message" rows: 4 required: true maxlength: 2000} "")
+  button(t.send)
+]))
+
+fn _decision(t decision) = article({class: "card post"} [
+  p(strong(unwrap_or(get(t.actions decision.action) decision.action)))
+  p({class: "written"} decision.explanation)
+  match decision.ends_at
+    None -> ()
+    moment -> p({class: "muted"} "{t.until} {moment}")
+  end
+  (if decision.revoked then p(t.revoked) else ())
+  (if decision.appeal_status == "none"
+    then _appeal_form(t decision)
+    else p(unwrap_or(get(t.appeals decision.appeal_status) "")))
+])
+
+fn _decisions(req context)
+  found = community.my_decisions(req)?
+  t = context.t
+  Ok(navigation.layout(context t.decisions [
+    components.nothing(t found.items)
+    found.items.map(fn(decision) = _decision(t decision))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_decisions(req) = kit.shown(req _decisions)
+
+fn _appealed(req)
+  me = profiles.mine(req)?
+  decision = core.by_public_id(moderation.decisions req.params.id "décision")?
+  moderation.appeal(me decision {message: kit.written(req.form() "message")})
+end
+
+fn appeal(req) = kit.finish(req _appealed(req) "/decisions")
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_get("/moderation" show_desk)
+  |> on_post("/moderation/reports/:id" decide)
+  |> on_post("/moderation/appeals/:id" answer)
+  |> on_get("/decisions" show_decisions)
+  |> on_post("/decisions/:id/appeal" appeal)

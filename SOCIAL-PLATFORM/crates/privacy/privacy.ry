@@ -1,0 +1,64 @@
+# social-privacy : les droits d'une personne sur ses données (RGPD).
+# L'export donne tout ce que la personne a écrit ou réglé ; la suppression efface
+# le compte et, avec lui, tout ce qui lui appartient.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../posts/posts
+use ../reactions/reactions
+use ../comments/comments
+use ../notifications/notifications
+use ../groups/groups
+use ../messaging/messaging
+use ../moderation/moderation
+use ../pins/pins
+use ../media/media
+use ../payments/payments
+use ../identity/identity
+
+fn _handles(ids) = profiles.rows |> where(:id :in ids) |> db.all |> map(fn(person) = person.handle)
+
+fn _written(table me) = table |> where(:author_id me.id) |> db.all
+
+fn _public_ids(ids) = posts.rows |> where(:id :in ids) |> db.all |> map(fn(post) = post.public_id)
+
+fn _group_names(me)
+  ids = groups.members |> where(:profile_id me.id) |> db.all |> map(fn(link) = link.community_id)
+  groups.rows |> where(:id :in ids) |> db.all |> map(fn(group) = group.name)
+end
+
+## Toutes les données d'une personne, dans un format ouvert.
+fn export(user me) = {
+  format: "social-platform-export/1"
+  exported_at: core.from_now(0)
+  account: {email: user.email email_verified: identity.is_verified(user) name: user.name created_at: user.created_at}
+  profile: profiles.own_view(me)
+  posts: _written(posts.rows me).map(fn(post) = posts.view(post me))
+  comments: _written(comments.rows me).map(comments.view)
+  reactions: reactions.rows |> where(:profile_id me.id) |> db.all |> map(fn(row) = {kind: row.kind created_at: row.created_at})
+  saved_posts: _public_ids(reactions.saved |> where(:profile_id me.id) |> db.all |> map(fn(row) = row.post_id))
+  following: _handles(relationships.followed_ids(me))
+  friends: _handles(relationships.friend_ids(me))
+  groups: _group_names(me)
+  messages: _written(messaging.messages me).map(messaging.view)
+  media: media.rows |> where(:owner_id me.id) |> db.all |> map(media.view)
+  boards: pins.boards |> where(:owner_id me.id) |> db.all |> map(pins.board_view)
+  payments: payments.of_profile(me) |> db.all |> map(payments.view)
+  muted_notifications: notifications.muted(me)
+  moderation: moderation.decisions |> where(:target_id me.id) |> db.all |> map(moderation.decision_view)
+}
+
+## Supprime le compte et tout ce qui lui appartient, ou rien du tout. `confirm`
+## doit être l'identifiant du profil : une requête envoyée par erreur n'efface rien.
+fn delete_account(user me fields)
+  if core.optional(fields "confirm") != Some(me.handle) then return core.invalid("confirm" "doit être votre identifiant")
+  paths = media.paths_of_profile(me)
+  db.transaction(fn()
+    groups.release(me)?
+    identity.forget_check(user)?
+    core.deleted(db.delete(profiles.rows me.id))?
+    core.deleted(db.delete(auth.users user.id))
+  end)?
+  media.erase_files(paths)
+end

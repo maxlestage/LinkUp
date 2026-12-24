@@ -1,0 +1,56 @@
+# social-security : ce qui protège l'application avant qu'un handler ne s'exécute.
+# Le pare-feu, les limites de débit et les en-têtes viennent de `mw.shield()`.
+
+use ../profiles/profiles
+use ../moderation/moderation
+
+fn _reads(req) = contains([:get :head :options] req.method)
+
+## Les pages de compte de Facile : se connecter, sortir, changer de mot de passe.
+account_pages = ["/login" "/logout" "/register" "/forgot-password" "/reset-password" "/account" "/settings/email"]
+
+## Ce qu'une personne sanctionnée garde le droit de faire : gérer sa connexion,
+## contester la décision et supprimer son compte.
+fn always_open(path) = contains(account_pages path)
+  or starts_with(path "/account/")
+  or starts_with(path "/two-factor")
+  or starts_with(path "/verify-email/")
+  or starts_with(path "/api/v1/identity/")
+  or starts_with(path "/decisions/") and ends_with(path "/appeal")
+  or starts_with(path "/api/v1/accounts/")
+  or path == "/settings/delete"
+  or starts_with(path "/api/v1/moderation/decisions/") and ends_with(path "/appeal")
+
+## Le middleware des sanctions : un compte suspendu ou banni ne peut plus rien
+## écrire, ni par l'API ni par les formulaires du site.
+fn guard(req next) = if _reads(req) or always_open(req.path)
+  then next(req)
+  else _unless_sanctioned(req next)
+
+fn _unless_sanctioned(req next) = match profiles.viewer(req)
+  Some(me) -> match moderation.sanction(me)
+    Some(decision) -> _suspended(req decision)
+    None -> next(req)
+  end
+  None -> next(req)
+end
+
+fn _suspended(req decision)
+  reason = "votre compte est suspendu : {decision.explanation}"
+  if starts_with(req.path "/api/") then return problem(403 reason)
+  page({title: "Compte suspendu" lang: "fr" theme: true noindex: true status: 403} [
+    main([h1("Compte suspendu") p(decision.explanation) p(a({href: "/decisions"} "Voir la décision et la contester"))])
+  ])
+end
+
+test "une sanction laisse ouverts la connexion, le recours et la suppression du compte"
+  assert(always_open("/logout") "se déconnecter")
+  assert(always_open("/api/v1/accounts/me") "le compte")
+  assert(always_open("/settings/delete") "la suppression depuis le site")
+  assert(always_open("/api/v1/moderation/decisions/x/appeal") "le recours")
+  assert(always_open("/decisions/x/appeal") "le recours depuis le site")
+  assert(not always_open("/api/v1/moderation/decisions/x/answer") "la réponse à un recours")
+  assert(not always_open("/api/v1/posts") "publier par l'API")
+  assert(not always_open("/new") "publier depuis le site")
+  assert(not always_open("/settings") "changer son profil")
+end

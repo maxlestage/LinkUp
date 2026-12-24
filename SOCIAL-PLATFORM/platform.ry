@@ -1,0 +1,105 @@
+# L'assemblage du monolithe modulaire : les modèles et les routes de chaque crate.
+
+use crates/api/api
+use crates/api/community
+use crates/api/library
+use crates/api/billing
+use crates/api/access
+use crates/identity/identity
+use crates/profiles/profiles
+use crates/relationships/relationships
+use crates/posts/posts
+use crates/reactions/reactions
+use crates/comments/comments
+use crates/notifications/notifications
+use crates/groups/groups
+use crates/messaging/messaging
+use crates/moderation/moderation
+use crates/pins/pins
+use crates/media/media
+use crates/payments/payments
+use crates/security/security
+use applications/web/web
+use applications/web/inbox
+use applications/web/desk
+use applications/web/communities
+use applications/web/boards
+use applications/web/address
+
+## Toutes les tables. Chacune vient après celles auxquelles elle renvoie.
+## Un changement qui touche des données déjà écrites est une nouvelle migration, avec
+## le numéro suivant : une migration déjà passée ne se modifie pas.
+all_models = [
+  profiles.rows
+  identity.checks
+  relationships.follows
+  relationships.friendships
+  relationships.blocks
+  groups.rows
+  groups.members
+  posts.rows
+  posts.tags
+  media.rows
+  media.contents
+  reactions.rows
+  reactions.saved
+  reactions.shares
+  comments.rows
+  notifications.rows
+  notifications.preferences
+  messaging.conversations
+  messaging.members
+  messaging.messages
+  moderation.reports
+  moderation.decisions
+  pins.boards
+  pins.members
+  pins.rows
+  payments.rows
+  payments.events
+]
+
+fn _with_payments(application provider) = match provider
+  Some(configured) -> billing.routes(application configured)
+  None -> application
+end
+
+# Sans fournisseur d'e-mails, FACILE affiche le lien de récupération dans le terminal
+# pendant le développement, et n'envoie rien en production.
+fn _account_options(mailer) = match mailer
+  Some(configured) -> {home: "/feed/following" mailer: fn(link) = identity.send_reset(configured link)}
+  None -> {home: "/feed/following"}
+end
+
+## L'application entière. `provider` est `Some(prestataire de paiement)` ou `None`,
+## `mailer` est `Some(fournisseur d'e-mails)` ou `None`.
+fn build(provider mailer) = app("SOCIAL-PLATFORM")
+  |> settings({lang: "fr" body_limit: 52000000})
+  |> models(all_models)
+  |> migrations([
+    migration(1 "creer_les_tables" all_models)
+  ])
+  |> auth.accounts(_account_options(mailer))
+  |> web.routes
+  |> inbox.routes
+  |> desk.routes
+  |> communities.routes
+  |> boards.routes
+  |> address.routes(mailer)
+  |> access.routes(mailer)
+  |> api.routes
+  |> community.routes
+  |> library.routes
+  |> _with_payments(provider)
+  |> assets("/static" "public")
+  |> pwa({
+    name: "SOCIAL-PLATFORM"
+    theme_color: "#1f5fbf"
+    background_color: "#ffffff"
+    network_only: web.personal_paths
+  })
+  |> health()
+  |> metrics()
+  |> api_docs("API v1" {path: "/api/v1/openapi.json" docs: false})
+  |> middleware(mw.shield())
+  |> middleware(security.guard)

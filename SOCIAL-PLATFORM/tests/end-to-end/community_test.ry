@@ -1,0 +1,127 @@
+# Les parcours des communautés, de la messagerie, de la recherche et de la modération.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn enter_moderator(name)
+  client.login({email: "{name}@example.com" name: name admin: true})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn made(path fields)
+  response = client.post(path {json: fields})
+  assert_eq(response.status 201)
+  response.json
+end
+
+test "créer une communauté, la rejoindre, la quitter"
+  enter("ada")
+  id = made("/api/v1/groups" {name: "Rythme"}).id
+  assert_eq(client.delete("/api/v1/groups/{id}/membership").status 409)
+  enter("grace")
+  assert_eq(client.put("/api/v1/groups/{id}/membership").json {role: "member" status: "active"})
+  assert_eq(client.get("/api/v1/groups/{id}").json.members 2)
+  assert_eq(client.delete("/api/v1/groups/{id}/membership").status 204)
+  assert_eq(client.get("/api/v1/groups/{id}").json.members 1)
+end
+
+test "une communauté privée demande un accord, une communauté sur invitation est invisible"
+  enter("grace")
+  enter("ada")
+  private_id = made("/api/v1/groups" {name: "Privée" visibility: "private"}).id
+  secret_id = made("/api/v1/groups" {name: "Secrète" visibility: "invitation"}).id
+  enter("grace")
+  assert_eq(client.put("/api/v1/groups/{private_id}/membership").json.status "requested")
+  assert_eq(client.get("/api/v1/groups/{secret_id}").status 404)
+  assert_eq(client.get("/api/v1/search/groups?q=secr").json.items [])
+  enter("ada")
+  assert_eq(client.put("/api/v1/groups/{private_id}/members/grace/invitation").json.status "active")
+  assert_eq(client.put("/api/v1/groups/{secret_id}/members/grace/invitation").json.status "invited")
+  enter("grace")
+  assert_eq(client.put("/api/v1/groups/{secret_id}/membership").json.status "active")
+end
+
+test "les rôles sont contrôlés par le serveur"
+  enter("ada")
+  id = made("/api/v1/groups" {name: "Rythme"}).id
+  enter("grace")
+  client.put("/api/v1/groups/{id}/membership")
+  assert_eq(client.put("/api/v1/groups/{id}/members/ada/ban").status 403)
+  assert_eq(client.put("/api/v1/groups/{id}/members/grace/role" {json: {role: "admin"}}).status 403)
+  enter("ada")
+  assert_eq(client.put("/api/v1/groups/{id}/members/grace/role" {json: {role: "owner"}}).status 403)
+  assert_eq(client.put("/api/v1/groups/{id}/members/grace/role" {json: {role: "moderator"}}).json.role "moderator")
+  assert_eq(client.put("/api/v1/groups/{id}/members/grace/ban").json.status "banned")
+  enter("grace")
+  assert_eq(client.put("/api/v1/groups/{id}/membership").status 403)
+  assert_eq(client.delete("/api/v1/groups/{id}/membership").status 403)
+end
+
+test "une conversation privée n'est lue que par ses membres"
+  enter("grace")
+  enter("ada")
+  id = made("/api/v1/messages" {to: ["grace"]}).id
+  assert_eq(made("/api/v1/messages" {to: ["grace"]}).id id)
+  message = made("/api/v1/messages/{id}" {body: "bonjour"}).id
+  assert_eq(client.patch("/api/v1/messages/{id}/{message}" {json: {body: "bonsoir"}}).json.edited true)
+  enter("grace")
+  read = client.get("/api/v1/messages/{id}").json.items
+  assert_eq(read.map(fn(found) = found.body) ["bonsoir"])
+  assert_eq(client.delete("/api/v1/messages/{id}/{message}").status 403)
+  enter("eve")
+  assert_eq(client.get("/api/v1/messages/{id}").status 404)
+  assert_eq(client.post("/api/v1/messages/{id}" {json: {body: "je lis"}}).status 404)
+end
+
+test "un message expiré disparaît, et un blocage ferme la conversation"
+  enter("grace")
+  enter("ada")
+  id = made("/api/v1/messages" {to: ["grace"]}).id
+  made("/api/v1/messages/{id}" {body: "ancien" expires_at: "2000-01-01T00:00:00Z"})
+  assert_eq(client.get("/api/v1/messages/{id}").json.items [])
+  client.put("/api/v1/relationships/grace/block")
+  assert_eq(client.post("/api/v1/messages/{id}" {json: {body: "encore"}}).status 403)
+end
+
+test "la recherche ne montre que ce qui est visible"
+  enter("ada")
+  made("/api/v1/posts" {body: "un secret partagé"})
+  made("/api/v1/posts" {body: "un secret gardé" audience: "private"})
+  enter("grace")
+  found = client.get("/api/v1/search/posts?q=secret").json.items
+  assert_eq(found.map(fn(post) = post.body) ["un secret partagé"])
+  people = client.get("/api/v1/search/profiles?q=ada").json.items
+  assert_eq(people.map(fn(person) = person.handle) ["ada"])
+  assert_eq(client.get("/api/v1/search/posts?q=a").status 422)
+end
+
+test "signaler, masquer, contester, rétablir"
+  enter("ada")
+  post = made("/api/v1/posts" {body: "contesté"}).id
+  enter("grace")
+  made("/api/v1/moderation/reports" {post: post reason: "spam"})
+  assert_eq(client.get("/api/v1/moderation/reports").status 403)
+  enter_moderator("alan")
+  report = client.get("/api/v1/moderation/reports").json.items[0].id
+  path = "/api/v1/moderation/reports/{report}/decision"
+  assert_eq(client.post(path {json: {action: "hide_post"}}).status 422)
+  decided = client.post(path {json: {action: "hide_post" explanation: "publicité"}})
+  assert_eq(decided.status 200)
+  assert_eq(client.post(path {json: {action: "none" explanation: "encore"}}).status 409)
+  decision = decided.json.id
+  enter("grace")
+  assert_eq(client.get("/api/v1/posts/{post}").status 404)
+  assert_eq(client.put("/api/v1/moderation/decisions/{decision}/appeal" {json: {message: "non"}}).status 404)
+  enter("ada")
+  assert_eq(client.put("/api/v1/moderation/decisions/{decision}/appeal" {json: {message: "c'est une erreur"}}).status 200)
+  enter_moderator("alan")
+  assert_eq(client.put("/api/v1/moderation/decisions/{decision}/answer" {json: {accepted: true}}).status 403)
+  enter_moderator("joan")
+  assert_eq(client.put("/api/v1/moderation/decisions/{decision}/answer" {json: {accepted: true}}).json.revoked true)
+  enter("grace")
+  assert_eq(client.get("/api/v1/posts/{post}").status 200)
+end

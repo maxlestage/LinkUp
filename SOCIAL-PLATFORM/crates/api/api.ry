@@ -1,0 +1,295 @@
+# social-api : l'API HTTP versionnée, sous /api/v1.
+# Les handlers lisent la requête, appellent les crates métier et montrent le
+# résultat : aucune règle métier n'est écrite ici.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../posts/posts
+use ../reactions/reactions
+use ../comments/comments
+use ../notifications/notifications
+use ../feed/feed
+use ../media/media
+
+# --- Montrer ---
+
+fn post_view(item) = {
+  ..posts.view(item.post item.author)
+  media: media.of_post(item.post).map(media.view)
+  counts: {..reactions.counts(item.post) comments: comments.total(item.post)}
+}
+
+fn post_page(found) = {items: found.items.map(post_view) next: found.next}
+
+# --- Profils ---
+
+fn my_profile(req) = Ok(profiles.own_view(profiles.mine(req)?))
+
+fn edit_profile(req)
+  me = profiles.mine(req)?
+  Ok(profiles.own_view(profiles.edit(me core.read_object(req)?)?))
+end
+
+# Un profil, tel que le visiteur a le droit de le voir.
+fn _visible_profile(req)
+  profile = profiles.by_handle(req.params.handle)?
+  match profiles.viewer(req)
+    Some(me) -> if relationships.blocked_between(me profile) then core.missing("profil") else Ok(profile)
+    None -> Ok(profile)
+  end
+end
+
+fn show_profile(req)
+  profile = _visible_profile(req)?
+  shown = match profiles.viewer(req)
+    Some(me) -> if me.id == profile.id or relationships.is_following(me profile)
+      then {..profiles.public_view({..profile private: false}) private: profile.private relation: relationships.between(me profile)}
+      else {..profiles.public_view(profile) relation: relationships.between(me profile)}
+    None -> profiles.public_view(profile)
+  end
+  Ok(shown)
+end
+
+fn profile_posts(req)
+  author = _visible_profile(req)?
+  Ok(post_page(feed.of_author(author profiles.viewer(req) req)?))
+end
+
+# --- Relations ---
+
+fn follow(req)
+  me = profiles.mine(req)?
+  other = relationships.target(me req.params.handle)?
+  link = relationships.follow(me other)?
+  notifications.notify(other me (if link.accepted then "follow" else "follow_request") None)?
+  Ok({following: link.accepted requested: not link.accepted})
+end
+
+fn unfollow(req)
+  me = profiles.mine(req)?
+  relationships.unfollow(me relationships.target(me req.params.handle)?)
+  no_content()
+end
+
+fn accept_follower(req)
+  me = profiles.mine(req)?
+  relationships.accept_follower(me relationships.target(me req.params.handle)?)?
+  Ok({accepted: true})
+end
+
+fn befriend(req)
+  me = profiles.mine(req)?
+  other = relationships.target(me req.params.handle)?
+  link = relationships.befriend(me other)?
+  notifications.notify(other me (if link.accepted then "friend_accepted" else "friend_request") None)?
+  Ok({friends: link.accepted requested: not link.accepted})
+end
+
+fn unfriend(req)
+  me = profiles.mine(req)?
+  relationships.unfriend(me relationships.target(me req.params.handle)?)
+  no_content()
+end
+
+# Bloquer et débloquer cherchent le profil directement : un blocage existant
+# le rendrait introuvable avec `relationships.target`.
+fn _other(req me)
+  other = profiles.by_handle(req.params.handle)?
+  if other.id == me.id then core.invalid("handle" "est votre propre profil") else Ok(other)
+end
+
+fn block(req)
+  me = profiles.mine(req)?
+  relationships.block(me _other(req me)?)?
+  Ok({blocked: true})
+end
+
+fn unblock(req)
+  me = profiles.mine(req)?
+  relationships.unblock(me _other(req me)?)
+  no_content()
+end
+
+# --- Publications ---
+
+# La publication citée, que l'auteur doit pouvoir voir et partager.
+fn _quoted_id(me fields) = match core.optional(fields "quote")
+  None -> Ok(None)
+  Some(public_id) -> do
+    quoted = posts.seen(Some(me) public_id)?
+    if quoted.post.sharing_allowed
+      then Ok(Some(quoted.post.id))
+      else core.forbidden("l'auteur n'autorise pas le partage")
+  end
+end
+
+fn create_post(req)
+  me = profiles.mine(req)?
+  given = core.read_object(req)?
+  quoted_id = _quoted_id(me given)?
+  fields = from_entries(entries(given) |> filter(fn(pair) = not contains(["quote" "media"] pair[0])))
+  post = media.publish(me fields unwrap_or(core.optional(given "media") []) quoted_id)?
+  notifications.tell_mentioned(me post)?
+  json(post_view({post: post author: me}) 201)
+end
+
+fn show_post(req) = Ok(post_view(posts.seen(profiles.viewer(req) req.params.id)?))
+
+fn edit_post(req)
+  me = profiles.mine(req)?
+  post = posts.owned(me req.params.id)?
+  changed = posts.edit(post core.read_object(req)?)?
+  Ok(post_view({post: changed author: me}))
+end
+
+fn delete_post(req)
+  me = profiles.mine(req)?
+  post = posts.owned(me req.params.id)?
+  paths = media.paths_of_post(post)
+  posts.delete(post)?
+  media.erase_files(paths)
+  no_content()
+end
+
+# --- Interactions ---
+
+## Réagit à une publication et prévient son auteur : `Ok({post author})`.
+fn react_to(me public_id kind)
+  item = posts.seen(Some(me) public_id)?
+  reactions.react(me item.post kind)?
+  notifications.notify(item.author me "reaction" Some(item.post.id))?
+  Ok(item)
+end
+
+fn react(req)
+  me = profiles.mine(req)?
+  kind = core.required_text(core.read_object(req)? "kind" 20)?
+  item = react_to(me req.params.id kind)?
+  Ok(reactions.counts(item.post))
+end
+
+fn unreact(req)
+  me = profiles.mine(req)?
+  reactions.unreact(me posts.seen(Some(me) req.params.id)?.post)
+  no_content()
+end
+
+fn save_post(req)
+  me = profiles.mine(req)?
+  reactions.keep(me posts.seen(Some(me) req.params.id)?.post)?
+  Ok({saved: true})
+end
+
+fn unsave_post(req)
+  me = profiles.mine(req)?
+  reactions.unkeep(me posts.seen(Some(me) req.params.id)?.post)
+  no_content()
+end
+
+fn share_post(req)
+  me = profiles.mine(req)?
+  item = posts.seen(Some(me) req.params.id)?
+  reactions.share(me item.post)?
+  notifications.notify(item.author me "share" Some(item.post.id))?
+  Ok({shared: true})
+end
+
+fn unshare_post(req)
+  me = profiles.mine(req)?
+  reactions.unshare(me posts.seen(Some(me) req.params.id)?.post)
+  no_content()
+end
+
+# --- Commentaires ---
+
+fn list_comments(req)
+  item = posts.seen(profiles.viewer(req) req.params.id)?
+  found = core.page_after(comments.of_post(item.post) comments.rows req)?
+  Ok({items: found.rows.map(comments.view) next: found.next})
+end
+
+## Commente une publication et prévient son auteur : `Ok(commentaire)`.
+fn comment_on(me public_id fields)
+  item = posts.seen(Some(me) public_id)?
+  comment = comments.add(me item.post fields)?
+  notifications.notify(item.author me "comment" Some(item.post.id))?
+  Ok(comment)
+end
+
+fn add_comment(req)
+  me = profiles.mine(req)?
+  comment = comment_on(me req.params.id core.read_object(req)?)?
+  json(comments.view(comment) 201)
+end
+
+fn delete_comment(req)
+  me = profiles.mine(req)?
+  item = posts.seen(Some(me) req.params.id)?
+  comments.delete(comments.removable(me item.post req.params.comment)?)?
+  no_content()
+end
+
+# --- Fils ---
+
+fn list_feeds(req) = {modes: feed.modes}
+
+fn read_feed(req) = Ok(post_page(feed.read_mode(req.params.mode profiles.viewer(req) req)?))
+
+fn read_tag(req) = Ok(post_page(feed.of_tag(req.params.tag profiles.viewer(req) req)?))
+
+# --- Notifications ---
+
+fn list_notifications(req)
+  me = profiles.mine(req)?
+  found = core.page_after(notifications.of_profile(me) notifications.rows req)?
+  Ok({items: found.rows.map(notifications.view) next: found.next unseen: notifications.unseen(me)})
+end
+
+fn read_notifications(req)
+  me = profiles.mine(req)?
+  notifications.mark_all_seen(me)
+  no_content()
+end
+
+fn mute_notifications(req)
+  me = profiles.mine(req)?
+  given = core.read_object(req)?
+  notifications.set_muted(me unwrap_or(core.optional(given "muted") []))?
+  Ok({muted: notifications.muted(me)})
+end
+
+# --- Les routes ---
+
+## Ajoute toutes les routes de l'API à une application.
+fn routes(application) = application
+  |> on_get("/api/v1/profiles/me" my_profile)
+  |> on_patch("/api/v1/profiles/me" edit_profile)
+  |> on_get("/api/v1/profiles/:handle" show_profile)
+  |> on_get("/api/v1/profiles/:handle/posts" profile_posts)
+  |> on_put("/api/v1/relationships/:handle/follow" follow)
+  |> on_delete("/api/v1/relationships/:handle/follow" unfollow)
+  |> on_put("/api/v1/relationships/:handle/follower" accept_follower)
+  |> on_put("/api/v1/relationships/:handle/friend" befriend)
+  |> on_delete("/api/v1/relationships/:handle/friend" unfriend)
+  |> on_put("/api/v1/relationships/:handle/block" block)
+  |> on_delete("/api/v1/relationships/:handle/block" unblock)
+  |> on_post("/api/v1/posts" create_post [mw.idempotency()])
+  |> on_get("/api/v1/posts/:id" show_post)
+  |> on_patch("/api/v1/posts/:id" edit_post)
+  |> on_delete("/api/v1/posts/:id" delete_post)
+  |> on_put("/api/v1/posts/:id/reaction" react)
+  |> on_delete("/api/v1/posts/:id/reaction" unreact)
+  |> on_put("/api/v1/posts/:id/save" save_post)
+  |> on_delete("/api/v1/posts/:id/save" unsave_post)
+  |> on_put("/api/v1/posts/:id/share" share_post)
+  |> on_delete("/api/v1/posts/:id/share" unshare_post)
+  |> on_get("/api/v1/posts/:id/comments" list_comments)
+  |> on_post("/api/v1/posts/:id/comments" add_comment [mw.idempotency()])
+  |> on_delete("/api/v1/posts/:id/comments/:comment" delete_comment)
+  |> on_get("/api/v1/feed" list_feeds)
+  |> on_get("/api/v1/feed/tags/:tag" read_tag)
+  |> on_get("/api/v1/feed/:mode" read_feed)
+  |> on_get("/api/v1/notifications" list_notifications)
+  |> on_put("/api/v1/notifications/seen" read_notifications)
+  |> on_put("/api/v1/notifications/preferences" mute_notifications)

@@ -1,0 +1,272 @@
+# social-api, seconde partie : communautés, messagerie, recherche et modération.
+# Comme dans api.ry, les handlers appellent les crates métier et ne décident rien.
+
+use api
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../posts/posts
+use ../feed/feed
+use ../groups/groups
+use ../notifications/notifications
+use ../messaging/messaging
+use ../search/search
+use ../moderation/moderation
+
+# --- Communautés ---
+
+fn create_group(req)
+  me = profiles.mine(req)?
+  group = groups.create(me core.read_object(req)?)?
+  json(groups.view(group) 201)
+end
+
+fn show_group(req) = Ok(groups.view(groups.seen(profiles.viewer(req) req.params.id)?))
+
+fn enter_group(req)
+  me = profiles.mine(req)?
+  link = groups.enter(me groups.seen(Some(me) req.params.id)?)?
+  Ok({role: link.role status: link.status})
+end
+
+fn quit_group(req)
+  me = profiles.mine(req)?
+  groups.quit(me groups.seen(Some(me) req.params.id)?)?
+  no_content()
+end
+
+## Invite une personne et la prévient, ou accepte sa demande : `Ok(lien)`.
+fn invite_to(me public_id handle)
+  group = groups.seen(Some(me) public_id)?
+  other = relationships.target(me handle)?
+  link = groups.invite(me group other)?
+  if link.status == "invited" then notifications.notify(other me "group_invitation" None)?
+  Ok(link)
+end
+
+fn invite_member(req)
+  me = profiles.mine(req)?
+  link = invite_to(me req.params.id req.params.handle)?
+  Ok({role: link.role status: link.status})
+end
+
+fn change_role(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  role = core.required_text(core.read_object(req)? "role" 20)?
+  link = groups.set_role(me group profiles.by_handle(req.params.handle)? role)?
+  Ok({role: link.role status: link.status})
+end
+
+fn ban_member(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  link = groups.ban(me group profiles.by_handle(req.params.handle)?)?
+  Ok({role: link.role status: link.status})
+end
+
+fn unban_member(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  groups.unban(me group profiles.by_handle(req.params.handle)?)?
+  no_content()
+end
+
+fn transfer_group(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  groups.transfer(me group profiles.by_handle(req.params.handle)?)?
+  Ok({transferred: true})
+end
+
+fn list_groups(req)
+  me = profiles.mine(req)?
+  found = core.page_after(groups.of_profile(me) groups.rows req)?
+  Ok({items: found.rows.map(groups.view) next: found.next})
+end
+
+fn list_members(req)
+  viewer = profiles.viewer(req)
+  group = groups.seen(viewer req.params.id)?
+  if not groups.can_read(viewer group) then return core.forbidden("réservé aux membres de cette communauté")
+  found = core.page_after(groups.people(group viewer) groups.members req)?
+  Ok({items: found.rows.map(groups.member_view) next: found.next})
+end
+
+fn group_posts(req)
+  viewer = profiles.viewer(req)
+  group = groups.seen(viewer req.params.id)?
+  Ok(api.post_page(feed.of_community(group viewer req)?))
+end
+
+fn withdraw_post(req)
+  me = profiles.mine(req)?
+  group = groups.seen(Some(me) req.params.id)?
+  posts.withdraw(me group req.params.post)?
+  no_content()
+end
+
+# --- Messagerie ---
+
+fn _people(me given) = match core.optional(given "to")
+  Some(handles) -> if type_of(handles) == "List" and all(handles fn(handle) = type_of(handle) == "Text")
+    then all_ok(handles.map(fn(handle) = relationships.target(me handle)))
+    else core.invalid("to" "doit être une liste d'identifiants")
+  None -> core.invalid("to" "est obligatoire")
+end
+
+## Ouvre la conversation demandée (`to`, `title`, `encrypted`) : `Ok(conversation)`.
+fn start_conversation(me given)
+  people = _people(me given)?
+  encrypted = core.optional(given "encrypted") == Some(true)
+  title = match core.optional(given "title")
+    Some(value) -> core.checked_text(value "title" 80)?
+    None -> ""
+  end
+  if len(people) == 1 and title == ""
+    then messaging.direct(me people[0] encrypted)
+    else messaging.gather(me people title encrypted)
+end
+
+fn open_conversation(req)
+  me = profiles.mine(req)?
+  conversation = start_conversation(me core.read_object(req)?)?
+  json(messaging.conversation_view(conversation) 201)
+end
+
+fn list_conversations(req)
+  me = profiles.mine(req)?
+  found = core.page_after(messaging.of_profile(me) messaging.conversations req)?
+  Ok({items: found.rows.map(messaging.conversation_view) next: found.next})
+end
+
+fn read_messages(req)
+  me = profiles.mine(req)?
+  conversation = messaging.mine(me req.params.id)?
+  found = core.page_after(messaging.visible(conversation) messaging.messages req)?
+  Ok({items: found.rows.map(messaging.view) next: found.next})
+end
+
+fn send_message(req)
+  me = profiles.mine(req)?
+  conversation = messaging.mine(me req.params.id)?
+  message = messaging.send(me conversation core.read_object(req)?)?
+  json(messaging.view(message) 201)
+end
+
+fn rewrite_message(req)
+  me = profiles.mine(req)?
+  message = messaging.written(me messaging.mine(me req.params.id)? req.params.message)?
+  body = core.required_text(core.read_object(req)? "body" messaging.longest_body)?
+  Ok(messaging.view(messaging.rewrite(message body)?))
+end
+
+fn erase_message(req)
+  me = profiles.mine(req)?
+  message = messaging.written(me messaging.mine(me req.params.id)? req.params.message)?
+  core.deleted(messaging.erase(message))?
+  no_content()
+end
+
+# --- Recherche ---
+
+fn search_profiles(req)
+  found = search.find_profiles(search.wanted(req)? profiles.viewer(req) req)?
+  Ok({items: found.rows.map(profiles.summary_view) next: found.next})
+end
+
+fn search_posts(req) = Ok(api.post_page(search.find_posts(search.wanted(req)? profiles.viewer(req) req)?))
+
+fn search_groups(req)
+  found = search.find_groups(search.wanted(req)? req)?
+  Ok({items: found.rows.map(groups.view) next: found.next})
+end
+
+# --- Modération ---
+
+# Le profil d'un administrateur, ou l'erreur 401 ou 403.
+fn moderator_of(req)
+  user = core.current_user(req)?
+  if user.admin then profiles.of_user(user) else core.forbidden("réservé à la modération")
+end
+
+# On ne signale que ce qu'on peut voir : une publication, ou un compte.
+fn report_content(req)
+  me = profiles.mine(req)?
+  given = core.read_object(req)?
+  match core.optional(given "post")
+    Some(public_id) -> do
+      item = posts.seen(Some(me) public_id)?
+      moderation.report(me item.author Some(item.post) given)?
+    end
+    None -> do
+      handle = core.required_text(given "handle" 30)?
+      moderation.report(me profiles.by_handle(handle)? None given)?
+    end
+  end
+  json({received: true} 201)
+end
+
+fn list_reports(req)
+  moderator_of(req)?
+  found = core.page_after(moderation.open_reports() moderation.reports req)?
+  Ok({items: found.rows.map(moderation.report_view) next: found.next})
+end
+
+fn decide_report(req)
+  moderator = moderator_of(req)?
+  report = core.by_public_id(moderation.reports req.params.id "signalement")?
+  Ok(moderation.decision_view(moderation.decide(moderator report core.read_object(req)?)?))
+end
+
+fn my_decisions(req)
+  me = profiles.mine(req)?
+  found = core.page_after(moderation.decisions |> where(:target_id me.id) moderation.decisions req)?
+  Ok({items: found.rows.map(moderation.decision_view) next: found.next})
+end
+
+fn appeal_decision(req)
+  me = profiles.mine(req)?
+  decision = core.by_public_id(moderation.decisions req.params.id "décision")?
+  Ok(moderation.decision_view(moderation.appeal(me decision core.read_object(req)?)?))
+end
+
+fn answer_appeal(req)
+  moderator = moderator_of(req)?
+  decision = core.by_public_id(moderation.decisions req.params.id "décision")?
+  accepted = core.optional(core.read_object(req)? "accepted")
+  if accepted != Some(true) and accepted != Some(false) then return core.invalid("accepted" "doit être vrai ou faux")
+  Ok(moderation.decision_view(moderation.answer_appeal(moderator decision (accepted == Some(true)))?))
+end
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_post("/api/v1/groups" create_group [mw.idempotency()])
+  |> on_get("/api/v1/groups" list_groups)
+  |> on_get("/api/v1/groups/:id" show_group)
+  |> on_get("/api/v1/groups/:id/posts" group_posts)
+  |> on_delete("/api/v1/groups/:id/posts/:post" withdraw_post)
+  |> on_get("/api/v1/groups/:id/members" list_members)
+  |> on_put("/api/v1/groups/:id/members/:handle/ownership" transfer_group)
+  |> on_delete("/api/v1/groups/:id/members/:handle/ban" unban_member)
+  |> on_put("/api/v1/groups/:id/membership" enter_group)
+  |> on_delete("/api/v1/groups/:id/membership" quit_group)
+  |> on_put("/api/v1/groups/:id/members/:handle/invitation" invite_member)
+  |> on_put("/api/v1/groups/:id/members/:handle/role" change_role)
+  |> on_put("/api/v1/groups/:id/members/:handle/ban" ban_member)
+  |> on_post("/api/v1/messages" open_conversation [mw.idempotency()])
+  |> on_get("/api/v1/messages" list_conversations)
+  |> on_get("/api/v1/messages/:id" read_messages)
+  |> on_post("/api/v1/messages/:id" send_message [mw.idempotency()])
+  |> on_patch("/api/v1/messages/:id/:message" rewrite_message)
+  |> on_delete("/api/v1/messages/:id/:message" erase_message)
+  |> on_get("/api/v1/search/profiles" search_profiles)
+  |> on_get("/api/v1/search/posts" search_posts)
+  |> on_get("/api/v1/search/groups" search_groups)
+  |> on_post("/api/v1/moderation/reports" report_content)
+  |> on_get("/api/v1/moderation/reports" list_reports)
+  |> on_post("/api/v1/moderation/reports/:id/decision" decide_report)
+  |> on_get("/api/v1/moderation/decisions" my_decisions)
+  |> on_put("/api/v1/moderation/decisions/:id/appeal" appeal_decision)
+  |> on_put("/api/v1/moderation/decisions/:id/answer" answer_appeal)

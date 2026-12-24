@@ -1,0 +1,11 @@
+# La signature des messages envoyés à un fournisseur : l'heure et le corps, avec un
+# secret partagé. C'est ce que `mw.signature` vérifie quand un message arrive ici.
+
+fn signed_headers(secret body)
+  moment = "{int(time())}"
+  {
+    "content-type": "application/json"
+    "x-timestamp": moment
+    "x-signature": hmac_sha256(secret "{moment}.{body}")
+  }
+end

@@ -1,0 +1,266 @@
+# social-groups : les communautés, leurs membres et leurs permissions.
+# Toute permission se décide ici, sur le serveur, à partir du rôle enregistré.
+
+use ../core/core
+use ../profiles/profiles
+
+visibilities = ["public" "private" "invitation"]
+
+roles = ["guest" "member" "moderator" "admin" "owner"]
+
+rows = model("groups" {
+  public_id: field(:uuid {required: true unique: true})
+  name: field(:text {required: true max: 80})
+  about: field(:text {default: "" max: 2000})
+  rules: field(:text {default: "" max: 5000})
+  visibility: field(:text {default: "public" one_of: visibilities})
+})
+
+members = model("group_members" {
+  public_id: field(:uuid {required: true unique: true})
+  community: belongs_to("groups" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+  role: field(:text {default: "member" one_of: roles})
+  status: field(:text {default: "active" one_of: ["active" "requested" "invited" "banned"]})
+} {unique: [[:community :profile]]})
+
+# --- Les permissions ---
+
+fn _level(role) = match role
+  "owner" -> 4
+  "admin" -> 3
+  "moderator" -> 2
+  "member" -> 1
+  _ -> 0
+end
+
+fn _needed(action) = match action
+  "read" -> 0
+  "post" -> 1
+  "moderate" -> 2
+  "manage" -> 3
+  _ -> 4
+end
+
+## Ce rôle permet-il cette action ? Une action inconnue est réservée au propriétaire.
+fn role_allows(role action) = _level(role) >= _needed(action)
+
+fn membership(group profile) = members
+  |> where(:community_id group.id)
+  |> where(:profile_id profile.id)
+  |> db.first
+
+fn _active(group profile) = match membership(group profile)
+  Some(link) -> if link.status == "active" then Some(link) else None
+  None -> None
+end
+
+fn allows(group profile action) = match _active(group profile)
+  Some(link) -> role_allows(link.role action)
+  None -> false
+end
+
+## `Ok(true)`, ou l'erreur 403.
+fn require(group profile action) = if allows(group profile action)
+  then Ok(true)
+  else core.forbidden("votre rôle ne permet pas cette action")
+
+## Le contenu d'une communauté publique se lit sans en être membre.
+fn can_read(viewer group) = match viewer
+  Some(me) -> group.visibility == "public" or allows(group me "read")
+  None -> group.visibility == "public"
+end
+
+# --- Trouver ---
+
+## Une communauté sur invitation n'existe pas pour qui n'y est pas lié.
+fn seen(viewer public_id)
+  group = core.by_public_id(rows public_id "communauté")?
+  known = match viewer
+    Some(me) -> is_some(membership(group me))
+    None -> false
+  end
+  if group.visibility != "invitation" or known then Ok(group) else core.missing("communauté")
+end
+
+# --- Agir ---
+
+## Crée une communauté, dont le créateur est propriétaire.
+fn create(me fields)
+  name = core.required_text(fields "name" 80)?
+  db.transaction(fn()
+    group = db.insert(rows {
+      name: name
+      about: unwrap_or(core.optional(fields "about") "")
+      rules: unwrap_or(core.optional(fields "rules") "")
+      visibility: unwrap_or(core.optional(fields "visibility") "public")
+    })?
+    db.insert(members {community_id: group.id profile_id: me.id role: "owner"})?
+    Ok(group)
+  end)
+end
+
+## Rejoindre : aussitôt une communauté publique ou sur invitation reçue, après accord une privée.
+fn enter(me group) = match membership(group me)
+  Some(link) -> match link.status
+    "banned" -> core.forbidden("vous ne pouvez pas rejoindre cette communauté")
+    "invited" -> db.update(members link.id {status: "active"})
+    _ -> Ok(link)
+  end
+  None -> match group.visibility
+    "public" -> db.insert(members {community_id: group.id profile_id: me.id})
+    "private" -> db.insert(members {community_id: group.id profile_id: me.id status: "requested"})
+    _ -> core.missing("communauté")
+  end
+end
+
+## Le propriétaire ne quitte pas sa communauté : elle resterait sans responsable.
+fn quit(me group) = match membership(group me)
+  Some(link) -> if link.role == "owner"
+    then core.conflict("transmettez d'abord la communauté à un autre membre")
+    else if link.status == "banned" then core.forbidden("vous êtes exclu de cette communauté")
+    else core.deleted(db.delete(members link.id))
+  None -> Ok(false)
+end
+
+fn invite(me group other)
+  require(group me "moderate")?
+  match membership(group other)
+    Some(link) -> match link.status
+      "requested" -> db.update(members link.id {status: "active"})
+      "banned" -> core.conflict("cette personne est exclue : levez d'abord son exclusion")
+      _ -> Ok(link)
+    end
+    None -> db.insert(members {community_id: group.id profile_id: other.id status: "invited"})
+  end
+end
+
+# Un membre que `me` peut gérer : son rôle est strictement inférieur au sien.
+fn _below(me group other)
+  mine = _active(group me)
+  theirs = membership(group other)
+  match [mine theirs]
+    [Some(a) Some(b)] -> if _level(a.role) > _level(b.role) then Ok(b) else core.forbidden("ce membre a un rôle égal ou supérieur au vôtre")
+    [None _] -> core.forbidden("vous n'êtes pas membre de cette communauté")
+    _ -> core.missing("membre")
+  end
+end
+
+## Change un rôle : personne ne donne un rôle égal ou supérieur au sien.
+fn set_role(me group other role)
+  require(group me "manage")?
+  link = _below(me group other)?
+  if not contains(roles role) then return core.invalid("role" "est inconnu")
+  if role == "owner" or not allows(group me "own") and role == "admin"
+    then core.forbidden("vous ne pouvez pas donner ce rôle")
+    else db.update(members link.id {role: role})
+end
+
+fn ban(me group other)
+  require(group me "moderate")?
+  link = _below(me group other)?
+  db.update(members link.id {status: "banned" role: "guest"})
+end
+
+## Lève une exclusion : la personne peut de nouveau demander à entrer.
+fn unban(me group other)
+  require(group me "moderate")?
+  match membership(group other)
+    Some(link) -> if link.status == "banned" then core.deleted(db.delete(members link.id)) else core.conflict("cette personne n'est pas exclue")
+    None -> core.missing("membre")
+  end
+end
+
+## Transmet la communauté à un membre actif ; l'ancien propriétaire devient administrateur.
+fn transfer(me group other)
+  require(group me "own")?
+  link = _below(me group other)?
+  if link.status != "active" then return core.conflict("cette personne n'est pas un membre actif")
+  db.transaction(fn()
+    db.update(members link.id {role: "owner"})?
+    match membership(group me)
+      Some(mine) -> db.update(members mine.id {role: "admin"})
+      None -> core.missing("membre")
+    end
+  end)
+end
+
+# --- Lister ---
+
+## Les communautés d'une personne, avec celles qui l'invitent.
+fn of_profile(me)
+  ids = members
+    |> where(:profile_id me.id)
+    |> where(:status :in ["active" "invited"])
+    |> db.all
+    |> map(fn(link) = link.community_id)
+  rows |> where(:id :in ids)
+end
+
+## Les id internes des communautés dont une personne est membre.
+fn joined_ids(me) = members
+  |> where(:profile_id me.id)
+  |> where(:status "active")
+  |> db.all
+  |> map(fn(link) = link.community_id)
+
+## Les membres d'une communauté. Les demandes, les invitations et les exclusions ne
+## se montrent qu'à sa modération.
+fn people(group viewer)
+  linked = members |> where(:community_id group.id)
+  moderates = match viewer
+    Some(me) -> allows(group me "moderate")
+    None -> false
+  end
+  if moderates then linked else linked |> where(:status "active")
+end
+
+fn member_view(link) = {
+  role: link.role
+  status: link.status
+  person: match db.find(profiles.rows link.profile_id)
+    Some(person) -> profiles.summary_view(person)
+    None -> None
+  end
+}
+
+## Quand un compte disparaît, chacune de ses communautés passe au membre actif de
+## plus haut rôle, le plus ancien à rôle égal. Sans autre membre, elle est supprimée.
+fn release(profile)
+  owned = members |> where(:profile_id profile.id) |> where(:role "owner") |> db.all
+  for link in owned do
+    _hand_over(link)?
+  end
+  Ok(true)
+end
+
+fn _hand_over(link)
+  others = members
+    |> where(:community_id link.community_id)
+    |> where(:status "active")
+    |> where(:id "!=" link.id)
+    |> db.all
+  if is_empty(others) then return core.deleted(db.delete(rows link.community_id))
+  heir = others[0]
+  for other in others do
+    if _level(other.role) > _level(heir.role) then heir = other
+  end
+  db.update(members heir.id {role: "owner"})
+end
+
+fn view(group) = {
+  id: group.public_id
+  name: group.name
+  about: core.or_empty(group.about)
+  rules: core.or_empty(group.rules)
+  visibility: group.visibility
+  members: db.count(members |> where(:community_id group.id) |> where(:status "active"))
+}
+
+test "chaque rôle a les permissions des rôles inférieurs"
+  assert(role_allows("owner" "manage") "le propriétaire gère")
+  assert(role_allows("moderator" "moderate") "le modérateur modère")
+  assert(not role_allows("moderator" "manage") "le modérateur ne gère pas")
+  assert(not role_allows("guest" "post") "l'invité ne publie pas")
+  assert(not role_allows("admin" "inconnue") "une action inconnue est refusée")
+end

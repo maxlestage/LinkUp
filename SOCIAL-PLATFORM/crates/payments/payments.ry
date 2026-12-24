@@ -1,0 +1,111 @@
+# social-payments : les paiements entre membres.
+# Le prestataire encaisse sur sa propre page : aucune donnée bancaire n'arrive ici.
+# Un paiement ne change d'état que sur un message signé du prestataire, jamais sur
+# la demande d'un navigateur.
+
+use ../core/core
+use ../profiles/profiles
+
+kinds = ["tip" "donation"]
+
+currencies = ["EUR"]
+
+## Le plus gros montant accepté, en centimes.
+largest_amount = 100000
+
+## Les montants sont des nombres entiers de centimes. Quand un compte est supprimé,
+## ses paiements restent, sans son nom : la comptabilité en a besoin.
+rows = model("payments" {
+  public_id: field(:uuid {required: true unique: true})
+  payer: belongs_to("profiles" {on_delete: :set_null})
+  payee: belongs_to("profiles" {on_delete: :set_null})
+  kind: field(:text {required: true one_of: kinds})
+  amount: field(:int {required: true min: 1 max: largest_amount})
+  currency: field(:text {default: "EUR" one_of: currencies})
+  status: field(:text {default: "pending" one_of: ["pending" "paid" "failed" "refund_requested" "refunded"] index: true})
+})
+
+## Les messages déjà traités : le prestataire peut envoyer deux fois le même.
+events = model("payment_events" {
+  event_id: field(:text {required: true unique: true max: 200})
+  payment: belongs_to("payments" {on_delete: :cascade})
+  kind: field(:text {required: true max: 40})
+})
+
+# --- Demander ---
+
+fn start(me other fields)
+  kind = core.required_text(fields "kind" 20)?
+  if not contains(kinds kind) then return core.invalid("kind" "est inconnu")
+  amount = unwrap_or(core.optional(fields "amount") 0)
+  if type_of(amount) != "Int" then return core.invalid("amount" "doit être un nombre entier de centimes")
+  if amount < 1 or amount > largest_amount then return core.invalid("amount" "doit être entre 1 et {largest_amount} centimes")
+  db.insert(rows {payer_id: me.id payee_id: other.id kind: kind amount: amount})
+end
+
+## Un paiement que `me` a fait ou reçu. Ceux des autres se présentent comme absents.
+fn mine(me public_id)
+  payment = core.by_public_id(rows public_id "paiement")?
+  if payment.payer_id == me.id or payment.payee_id == me.id then Ok(payment) else core.missing("paiement")
+end
+
+fn of_profile(me) = rows |> where_any([[:payer_id me.id] [:payee_id me.id]])
+
+## Seule la personne payée accorde un remboursement. Il n'est fait que lorsque le
+## prestataire le confirme.
+fn ask_refund(me payment)
+  if payment.payee_id != me.id then return core.forbidden("seule la personne payée peut rembourser")
+  if payment.status != "paid" then return core.conflict("ce paiement ne peut pas être remboursé")
+  db.update(rows payment.id {status: "refund_requested"})
+end
+
+# --- Appliquer les messages du prestataire ---
+
+## L'état que donne un message, ou une erreur 409 quand il n'a pas de sens.
+fn after(status kind) = match [status kind]
+  ["pending" "payment.paid"] -> Ok("paid")
+  ["pending" "payment.failed"] -> Ok("failed")
+  ["paid" "payment.refunded"] -> Ok("refunded")
+  ["refund_requested" "payment.refunded"] -> Ok("refunded")
+  _ -> core.conflict("ce message ne s'applique pas à un paiement {status}")
+end
+
+## Applique un message déjà authentifié. Le même message reçu deux fois n'a qu'un effet.
+fn apply(fields)
+  event_id = core.required_text(fields "id" 200)?
+  kind = core.required_text(fields "type" 40)?
+  payment = core.by_public_id(rows core.required_text(fields "payment" 40)? "paiement")?
+  if db.exists(events |> where(:event_id event_id)) then return Ok(payment)
+  # Le montant encaissé doit être celui demandé : la page de paiement est hors d'ici.
+  same = core.optional(fields "amount") == Some(payment.amount) and core.optional(fields "currency") == Some(payment.currency)
+  if not same then return core.invalid("amount" "n'est pas celui du paiement")
+  status = after(payment.status kind)?
+  db.transaction(fn()
+    db.insert(events {event_id: event_id payment_id: payment.id kind: kind})?
+    db.update(rows payment.id {status: status})
+  end)
+end
+
+fn _person(id) = match db.find(profiles.rows id)
+  Some(person) -> profiles.summary_view(person)
+  None -> None
+end
+
+fn view(payment) = {
+  id: payment.public_id
+  kind: payment.kind
+  amount: payment.amount
+  currency: payment.currency
+  status: payment.status
+  created_at: payment.created_at
+  payer: if payment.payer_id == None then None else _person(payment.payer_id)
+  payee: if payment.payee_id == None then None else _person(payment.payee_id)
+}
+
+test "un paiement ne change d'état que dans l'ordre"
+  assert_eq(after("pending" "payment.paid") Ok("paid"))
+  assert_eq(after("refund_requested" "payment.refunded") Ok("refunded"))
+  assert(is_err(after("pending" "payment.refunded")) "rien à rembourser")
+  assert(is_err(after("refunded" "payment.paid")) "déjà remboursé")
+  assert(is_err(after("paid" "inconnu")) "un message inconnu")
+end

@@ -1,0 +1,91 @@
+# Les composants partagés par les pages. Chacun reçoit des valeurs et rend une vue :
+# aucun ne lit la base ni la requête. `t` est l'enregistrement des textes d'une langue.
+
+# --- Les formulaires ---
+
+fn text_input(caption attributes) = label({class: "field"} [
+  span(caption)
+  h("input" {type: "text" ..attributes})
+])
+
+fn text_area(caption attributes written) = label({class: "field"} [
+  span(caption)
+  h("textarea" attributes written)
+])
+
+## Une liste de choix : `pairs` contient des `[valeur texte]`.
+fn choice(caption name pairs chosen) = label({class: "field"} [
+  span(caption)
+  h("select" {name: name} pairs.map(fn(pair) = h("option" {value: pair[0] selected: pair[0] == chosen} pair[1])))
+])
+
+fn tick(caption name checked) = label({class: "tick"} [
+  h("input" {type: "checkbox" name: name value: "on" checked: checked})
+  span(caption)
+])
+
+## Un bouton qui fait une action : un formulaire, pour marcher sans JavaScript.
+fn post_button(path caption) = form({method: "post" action: path class: "inline"} [
+  button({class: "ghost"} caption)
+])
+
+# --- Les publications ---
+
+fn media_view(item) = match item.kind
+  "photo" -> img({src: item.url alt: item.alt loading: "lazy"})
+  "video" -> h("video" {src: item.url controls: true playsinline: true preload: "metadata" "aria-label": item.alt} [])
+  _ -> h("audio" {src: item.url controls: true preload: "metadata" "aria-label": item.alt} [])
+end
+
+fn person_link(person) = a({class: "person" href: "/profiles/{person.handle}"} [
+  strong(person.display_name)
+  span({class: "muted"} " @{person.handle}")
+])
+
+fn _tag_link(tag) = a({href: "/tags/{tag}"} "#" + tag)
+
+fn _counts(t counts)
+  reactions = sum(entries(counts.reactions).map(fn(pair) = pair[1]))
+  p({class: "muted"} "{t.reactions_label} : {reactions} · {t.comments} : {counts.comments} · {t.shares} : {counts.shares}")
+end
+
+fn _community_link(group) = match group
+  None -> ()
+  found -> span([" · " a({href: "/groups/{found.id}"} found.name)])
+end
+
+## Une publication, telle que l'API la montre.
+fn post_card(t post) = article({class: "card post"} [
+  p([
+    person_link(post.author)
+    span(" · ")
+    a({href: "/posts/{post.id}"} h("time" {datetime: post.publish_at} take(post.publish_at 10)))
+    _community_link(post.community)
+  ])
+  (if post.title == "" then () else h2(post.title))
+  (if post.body == "" then () else p({class: "written"} post.body))
+  (if post.link == "" then () else p(a({href: post.link rel: "noopener nofollow ugc"} post.link)))
+  div({class: "media"} post.media.map(media_view))
+  p({class: "tags"} post.hashtags.map(_tag_link))
+  _counts(t post.counts)
+])
+
+fn comment_item(t comment) = li({class: "comment"} [
+  match comment.author
+    None -> strong(t.someone)
+    author -> person_link(author)
+  end
+  p({class: "written"} comment.body)
+])
+
+## Ce que montre une liste vide.
+fn nothing(t items) = if is_empty(items) then p({class: "muted"} t.empty) else ()
+
+## Un contenu replié sous son titre.
+fn fold(caption contents) = h("details" {} [h("summary" {} caption) contents])
+
+## Le lien vers la suite d'une liste. `kept` garde les autres mots de l'adresse.
+fn older(t next kept) = match next
+  Some(cursor) -> p(a({class: "button ghost" rel: "next" href: "?" + format_query({..kept cursor: cursor})} t.older))
+  None -> ()
+end

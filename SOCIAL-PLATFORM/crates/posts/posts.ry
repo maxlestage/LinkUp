@@ -1,0 +1,254 @@
+# social-posts : les publications, leurs réglages et la règle qui dit qui les voit.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../groups/groups
+
+kinds = ["text" "article" "link" "question" "photo" "gallery" "short_video" "long_video" "audio" "document" "mixed"]
+
+## `community` veut dire : ceux qui peuvent lire la communauté où elle est publiée.
+audiences = ["public" "followers" "friends" "private" "community"]
+
+longest_body = 20000
+
+## Les publications. Une publication programmée est une publication dont
+## `publish_at` est à venir : elle paraît à l'heure dite sans aucune tâche de fond.
+rows = model("posts" {
+  public_id: field(:uuid {required: true unique: true})
+  author: belongs_to("profiles" {on_delete: :cascade})
+  kind: field(:text {default: "text" one_of: kinds})
+  title: field(:text {default: "" max: 200})
+  body: field(:text {default: "" max: longest_body})
+  link: field(:text {default: "" max: 2000})
+  language: field(:text {default: "fr" max: 10})
+  audience: field(:text {default: "public" one_of: audiences index: true})
+  draft: field(:bool {default: false})
+  hidden: field(:bool {default: false})
+  publish_at: field(:datetime {required: true index: true})
+  expires_at: :datetime
+  comments_allowed: field(:bool {default: true})
+  sharing_allowed: field(:bool {default: true})
+  download_allowed: field(:bool {default: false})
+  quoted: belongs_to("posts" {on_delete: :set_null})
+  community: belongs_to("groups" {on_delete: :set_null})
+} {index: [[:author :publish_at] [:community :publish_at]]})
+
+## Un hashtag par ligne, pour trouver les publications d'un sujet et les tendances.
+tags = model("post_tags" {
+  post: belongs_to("posts" {on_delete: :cascade})
+  tag: field(:text {required: true max: 60 index: true})
+} {unique: [[:post :tag]]})
+
+# --- Lire un texte ---
+
+## Les hashtags d'un texte, sans `#`, en minuscules et sans doublon (20 au plus).
+fn hashtags(body) = captures_all(body "#(\\w+)") |> map(fn(found) = lower(found[1])) |> unique |> take(20)
+
+## Les identifiants mentionnés dans un texte (`@ada_l`), sans doublon (20 au plus).
+fn mentions(body) = captures_all(body "@([A-Za-z0-9_]+)") |> map(fn(found) = lower(found[1])) |> unique |> take(20)
+
+# --- Qui voit quoi ---
+
+## Les publications parues et non expirées.
+fn live(query)
+  now_text = core.from_now(0)
+  query
+    |> where(:draft false)
+    |> where(:hidden false)
+    |> where(:publish_at "<=" now_text)
+    |> where_any([[:expires_at :is_null] [:expires_at ">" now_text]])
+end
+
+fn is_live(post)
+  now_text = core.from_now(0)
+  expired = match post.expires_at
+    Some(moment) -> moment <= now_text
+    None -> false
+    moment -> moment <= now_text
+  end
+  not post.draft and not post.hidden and post.publish_at <= now_text and not expired
+end
+
+## La communauté d'une publication : `Some(communauté)` ou `None`.
+fn community_of(post) = match post.community_id
+  None -> None
+  id -> db.find(groups.rows id)
+end
+
+# Une communauté supprimée ne laisse la publication qu'à son auteur.
+fn _in_community(viewer post) = match community_of(post)
+  Some(group) -> groups.can_read(viewer group)
+  None -> false
+end
+
+fn _open_to_all(post author) = match post.audience
+  "public" -> not author.private
+  "community" -> _in_community(None post)
+  _ -> false
+end
+
+## La seule règle de visibilité d'une publication : toute lecture passe par elle.
+## `viewer` est `Some(profil)` ou `None` pour un visiteur.
+fn can_see(viewer post author) = match viewer
+  None -> is_live(post) and _open_to_all(post author)
+  Some(me) -> if me.id == author.id then true
+    else is_live(post) and not relationships.blocked_between(me author) and _in_audience(me post author)
+end
+
+fn _in_audience(me post author) = match post.audience
+  "public" -> not author.private or relationships.is_following(me author)
+  "followers" -> relationships.is_following(me author)
+  "friends" -> relationships.are_friends(me author)
+  "community" -> _in_community(Some(me) post)
+  _ -> false
+end
+
+## L'auteur d'une publication : `Ok(profil)` ou une erreur 404.
+fn author_of(post) = match db.find(profiles.rows post.author_id)
+  Some(author) -> Ok(author)
+  None -> core.missing("auteur")
+end
+
+## Une publication que `viewer` peut voir, avec son auteur. Ce qu'il ne peut
+## pas voir se présente comme absent : 404, jamais 403.
+fn seen(viewer public_id)
+  post = core.by_public_id(rows public_id "publication")?
+  author = author_of(post)?
+  if can_see(viewer post author) then Ok({post: post author: author}) else core.missing("publication")
+end
+
+## Une publication de `me`, pour la modifier ou la supprimer.
+fn owned(me public_id)
+  post = core.by_public_id(rows public_id "publication")?
+  if post.author_id == me.id then Ok(post) else core.missing("publication")
+end
+
+# --- Écrire ---
+
+writable = ["kind" "title" "body" "link" "language" "audience" "draft" "publish_at" "expires_at" "comments_allowed" "sharing_allowed" "download_allowed"]
+
+## Les champs qui peuvent rester vides.
+clearable = ["title" "body" "link" "expires_at"]
+
+fn _checked(fields)
+  for name in keys(fields) do
+    if not contains(writable name) then return core.invalid(name "n'est pas un champ d'une publication")
+  end
+  core.optional_instant(fields "publish_at")?
+  core.optional_instant(fields "expires_at")?
+  # Une valeur vide efface un texte ou l'expiration ; ailleurs, elle est ignorée.
+  Ok(from_entries(entries(fields) |> filter(fn(pair) = not core.is_unset(pair[1]) or contains(clearable pair[0]))))
+end
+
+## Les sortes dont le contenu est un fichier : social-media vérifie qu'il est là.
+media_kinds = ["photo" "gallery" "short_video" "long_video" "audio"]
+
+fn _has_content(post) = not core.is_unset(post.body)
+  or not core.is_unset(post.title)
+  or not core.is_unset(post.link)
+  or contains(media_kinds post.kind)
+
+fn _complete(post)
+  if not _has_content(post) then return core.invalid("body" "est obligatoire")
+  link = core.or_empty(post.link)
+  if link != "" and not matches(link "https?://.+") then return core.invalid("link" "doit être une adresse web")
+  if post.kind == "link" and link == "" then return core.invalid("link" "est obligatoire pour un lien")
+  if post.kind == "article" and core.is_unset(post.title) then return core.invalid("title" "est obligatoire pour un article")
+  Ok(post)
+end
+
+fn _write_tags(post)
+  db.delete_where(tags |> where(:post_id post.id))
+  db.insert_all(tags hashtags(core.or_empty(post.body)).map(fn(tag) = {post_id: post.id tag: take(tag 60)}))
+end
+
+# Où publier : `Ok({})`, ou la communauté que nomme `community`, si le rôle de `me` le permet.
+fn _place(me fields) = match core.optional(fields "community")
+  Some(public_id) -> do
+    group = groups.seen(Some(me) public_id)?
+    groups.require(group me "post")?
+    Ok({community_id: group.id audience: "community"})
+  end
+  None -> if core.optional(fields "audience") == Some("community")
+    then core.invalid("community" "est obligatoire")
+    else Ok({})
+end
+
+## Publie, programme ou garde en brouillon : la publication et ses hashtags
+## sont écrits ensemble, ou pas du tout. `community` décide de l'audience.
+fn create(me fields quoted_id)
+  place = _place(me fields)?
+  given = _checked(from_entries(entries(fields) |> filter(fn(pair) = pair[0] != "community")))?
+  db.transaction(fn()
+    post = db.insert(rows {publish_at: core.from_now(0) language: me.language ..given ..place author_id: me.id quoted_id: quoted_id})?
+    _complete(post)?
+    _write_tags(post)?
+    Ok(post)
+  end)
+end
+
+# Ce changement ferait-il entrer la publication dans une communauté, ou l'en sortirait-il ?
+fn _moves(post given) = match get(given "audience")
+  Some(audience) -> (audience == "community") != (post.audience == "community")
+  None -> false
+end
+
+## Retire une publication d'une communauté, sur décision de sa modération : son
+## auteur la garde, pour lui seul.
+fn withdraw(me group public_id)
+  groups.require(group me "moderate")?
+  post = core.by_public_id(rows public_id "publication")?
+  if post.community_id != group.id then return core.missing("publication")
+  db.update(rows post.id {community_id: None audience: "private"})
+end
+
+## La sorte d'une publication ne change pas : ses médias en dépendent.
+fn edit(post fields)
+  given = _checked(fields)?
+  if contains(keys(given) "kind") then return core.invalid("kind" "ne peut pas être modifié")
+  if _moves(post given) then return core.invalid("audience" "ne peut pas changer de communauté")
+  db.transaction(fn()
+    changed = db.update(rows post.id given)?
+    _complete(changed)?
+    _write_tags(changed)?
+    Ok(changed)
+  end)
+end
+
+fn delete(post) = core.deleted(db.delete(rows post.id))
+
+# --- Montrer ---
+
+fn _community_view(post) = match community_of(post)
+  Some(group) -> {id: group.public_id name: group.name}
+  None -> None
+end
+
+fn view(post author) = {
+  id: post.public_id
+  author: profiles.summary_view(author)
+  kind: post.kind
+  title: core.or_empty(post.title)
+  body: core.or_empty(post.body)
+  link: core.or_empty(post.link)
+  language: post.language
+  audience: post.audience
+  community: _community_view(post)
+  draft: post.draft
+  publish_at: post.publish_at
+  expires_at: post.expires_at
+  comments_allowed: post.comments_allowed
+  sharing_allowed: post.sharing_allowed
+  download_allowed: post.download_allowed
+  hashtags: hashtags(core.or_empty(post.body))
+}
+
+test "les hashtags sont en minuscules et sans doublon"
+  assert_eq(hashtags("Vive le #Rythme et la #musique, #rythme !") ["rythme" "musique"])
+  assert_eq(hashtags("rien ici") [])
+end
+
+test "les mentions donnent des identifiants"
+  assert_eq(mentions("merci @Ada_L et @grace, @ada_l") ["ada_l" "grace"])
+end

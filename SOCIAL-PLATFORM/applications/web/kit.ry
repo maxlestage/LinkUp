@@ -1,0 +1,66 @@
+# Ce que toutes les pages du site partagent : leur contexte, leurs refus et leurs retours.
+
+use ../../interfaces/components/components
+use ../../interfaces/i18n/i18n
+use ../../interfaces/navigation/navigation
+use ../../crates/notifications/notifications
+use ../../crates/profiles/profiles
+
+## Ce qu'une page sait de la requête : {viewer moderator here back t unseen}.
+fn of_request(req)
+  viewer = profiles.viewer(req)
+  {
+    viewer: viewer
+    moderator: match req.user()
+      Some(user) -> user.admin
+      None -> false
+    end
+    here: req.path
+    # Où revenir après la connexion : une adresse de formulaire ne se lit pas.
+    back: if req.method == :get then req.path else "/feed/chronological"
+    t: i18n.words(i18n.wanted(req viewer))
+    unseen: match viewer
+      Some(me) -> notifications.unseen(me)
+      None -> 0
+    end
+  }
+end
+
+## La page d'un refus, ou la page de connexion quand il en faut une.
+fn refused(context refusal)
+  known = type_of(refusal) == "Record"
+  code = if known then unwrap_or(get(refusal "status") 400) else 400
+  if code == 401 then return redirect("/login?next={context.back}")
+  reason = if known then unwrap_or(get(refusal "error") context.t.refused) else context.t.refused
+  navigation.layout(context context.t.error p({role: "alert"} reason) code)
+end
+
+## Une page : `build(req context)` donne `Ok(vue)`, ou l'erreur à montrer.
+fn shown(req build)
+  context = of_request(req)
+  match build(req context)
+    Ok(view) -> view
+    Err(refusal) -> refused(context refusal)
+  end
+end
+
+## Après une action : la page où aller, ou la page du refus.
+fn finish(req result path) = match result
+  Err(refusal) -> refused(of_request(req) refusal)
+  _ -> redirect(path)
+end
+
+## Un champ de formulaire ; un champ absent est vide.
+fn written(fields name) = unwrap_or(get(fields name) "")
+
+## Un champ facultatif : `None` quand il est vide.
+fn chosen(fields name) = if written(fields name) == "" then None else written(fields name)
+
+fn ticked(fields name) = get(fields name) == Some("on")
+
+## Une liste de publications. `kept` garde les autres mots de l'adresse d'une page à l'autre.
+fn post_list(context found kept) = [
+  components.nothing(context.t found.items)
+  found.items.map(fn(post) = components.post_card(context.t post))
+  components.older(context.t found.next kept)
+]

@@ -1,0 +1,98 @@
+# Les parcours du site pour la messagerie, la modération et les recours.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn enter_moderator(name)
+  client.login({email: "{name}@example.com" name: name admin: true})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn shown(path)
+  response = client.get(path)
+  assert_eq(response.status 200)
+  response.body
+end
+
+test "écrire à quelqu'un depuis le site"
+  enter("grace")
+  enter("ada")
+  opened = client.post("/messages" {form: {to: "@grace" title: ""}})
+  assert_eq(opened.status 303)
+  path = opened.headers.location
+  assert_eq(client.post(path {form: {body: "bonjour Grace"}}).status 303)
+  assert(contains(shown("/messages") ">grace</a>") "la conversation porte le nom de l'autre")
+  enter("grace")
+  assert(contains(shown("/messages") ">ada</a>") "et inversement")
+  assert(contains(shown(path) "bonjour Grace") "le message est lu")
+  enter("eve")
+  assert_eq(client.get(path).status 404)
+  assert_eq(client.post(path {form: {body: "je lis"}}).status 404)
+end
+
+test "effacer son message, commencer sans personne"
+  enter("grace")
+  enter("ada")
+  path = client.post("/messages" {form: {to: "grace" title: ""}}).headers.location
+  client.post(path {form: {body: "une bêtise"}})
+  message = client.get("/api/v1{path}").json.items[0].id
+  enter("grace")
+  assert_eq(client.post("{path}/{message}/delete").status 403)
+  enter("ada")
+  assert_eq(client.post("{path}/{message}/delete").status 303)
+  assert(not contains(shown(path) "une bêtise") "le message a disparu")
+  assert_eq(client.post("/messages" {form: {to: " , " title: ""}}).status 422)
+  assert_eq(client.post("/messages" {form: {to: "personne_ici" title: ""}}).status 404)
+end
+
+test "une conversation chiffrée ne s'écrit pas en clair depuis le site"
+  enter("grace")
+  enter("ada")
+  made = client.post("/api/v1/messages" {json: {to: ["grace"] encrypted: true}})
+  assert_eq(made.status 201)
+  path = "/messages/{made.json.id}"
+  client.post("/api/v1{path}" {json: {body: "enveloppe-illisible"}})
+  assert(not contains(shown(path) "enveloppe-illisible") "l'enveloppe n'est pas montrée")
+  assert_eq(client.post(path {form: {body: "en clair"}}).status 422)
+end
+
+test "la modération décide et examine un recours depuis le site"
+  enter("ada")
+  post = client.post("/api/v1/posts" {json: {body: "contenu contesté"}}).json.id
+  enter("grace")
+  assert_eq(client.post("/api/v1/moderation/reports" {json: {post: post reason: "spam"}}).status 201)
+  assert_eq(client.get("/moderation").status 403)
+  enter_moderator("alan")
+  assert(contains(shown("/moderation") "contenu contesté") "le contenu signalé est montré")
+  report = client.get("/api/v1/moderation/reports").json.items[0].id
+  sent = {action: "hide_post" days: "7" explanation: "publicité"}
+  assert_eq(client.post("/moderation/reports/{report}" {form: sent}).status 303)
+  enter("ada")
+  assert(contains(shown("/decisions") "publicité") "la décision est expliquée")
+  decision = client.get("/api/v1/moderation/decisions").json.items[0].id
+  assert_eq(client.post("/decisions/{decision}/appeal" {form: {message: "une erreur"}}).status 303)
+  enter_moderator("joan")
+  assert(contains(shown("/moderation") "une erreur") "le recours est montré")
+  assert_eq(client.post("/moderation/appeals/{decision}" {form: {accepted: "yes"}}).status 303)
+  enter("grace")
+  assert_eq(client.get("/posts/{post}").status 200)
+end
+
+test "une personne suspendue peut contester depuis le site"
+  enter("ada")
+  enter("grace")
+  client.post("/api/v1/moderation/reports" {json: {handle: "ada" reason: "harassment"}})
+  assert_eq(client.post("/moderation/reports/x" {form: {action: "ban" explanation: "non"}}).status 403)
+  enter_moderator("alan")
+  report = client.get("/api/v1/moderation/reports").json.items[0].id
+  sent = {action: "suspend" days: "7" explanation: "insultes"}
+  assert_eq(client.post("/moderation/reports/{report}" {form: sent}).status 303)
+  client.login("ada@example.com")
+  assert_eq(client.post("/messages" {form: {to: "grace" title: ""}}).status 403)
+  decision = client.get("/api/v1/moderation/decisions").json.items[0].id
+  assert_eq(client.post("/decisions/{decision}/appeal" {form: {message: "pardon"}}).status 303)
+end

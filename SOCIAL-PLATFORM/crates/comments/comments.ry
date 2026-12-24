@@ -1,0 +1,66 @@
+# social-comments : commentaires et réponses.
+
+use ../core/core
+use ../profiles/profiles
+
+longest_body = 2000
+
+## Une réponse est un commentaire qui a un parent. Supprimer un commentaire supprime ses réponses.
+rows = model("comments" {
+  public_id: field(:uuid {required: true unique: true})
+  post: belongs_to("posts" {on_delete: :cascade})
+  author: belongs_to("profiles" {on_delete: :cascade})
+  parent: belongs_to("comments" {on_delete: :cascade})
+  body: field(:text {required: true max: longest_body})
+})
+
+fn of_post(post) = rows |> where(:post_id post.id)
+
+fn total(post) = db.count(of_post(post))
+
+## Le commentaire auquel on répond, qui doit être sous la même publication.
+fn _parent_id(post fields) = match core.optional(fields "reply_to")
+  None -> Ok(None)
+  Some(public_id) -> do
+    parent = core.by_public_id(rows public_id "commentaire")?
+    if parent.post_id == post.id then Ok(Some(parent.id)) else core.missing("commentaire")
+  end
+end
+
+fn add(me post fields)
+  if not post.comments_allowed then return core.forbidden("les commentaires sont fermés")
+  body = core.required_text(fields "body" longest_body)?
+  parent_id = _parent_id(post fields)?
+  db.insert(rows {post_id: post.id author_id: me.id parent_id: parent_id body: body})
+end
+
+## Un commentaire peut être supprimé par son auteur, ou par l'auteur de la publication.
+fn removable(me post public_id)
+  comment = core.by_public_id(rows public_id "commentaire")?
+  if comment.post_id != post.id then return core.missing("commentaire")
+  if comment.author_id == me.id or post.author_id == me.id
+    then Ok(comment)
+    else core.forbidden("ce commentaire n'est pas à vous")
+end
+
+fn delete(comment) = core.deleted(db.delete(rows comment.id))
+
+## L'identifiant public du commentaire auquel celui-ci répond, s'il y en a un.
+fn _reply_to(comment) = match comment.parent_id
+  None -> None
+  id -> match db.find(rows id)
+    Some(parent) -> Some(parent.public_id)
+    None -> None
+  end
+end
+
+fn view(comment) = {
+  id: comment.public_id
+  body: comment.body
+  created_at: comment.created_at
+  reply_to: _reply_to(comment)
+  author: match db.find(profiles.rows comment.author_id)
+    Some(author) -> profiles.summary_view(author)
+    None -> None
+  end
+}

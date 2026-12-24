@@ -1,0 +1,330 @@
+# Retirer d'une photo ce qu'elle dit de la personne : position, date, appareil,
+# commentaires. L'image n'est pas recompressée : le fichier est relu bloc par bloc, et
+# seuls les blocs utiles à l'image sont gardés. Un format illisible est refusé.
+
+use ../core/core
+
+## Au-delà, un fichier est fait pour épuiser le serveur, pas pour être regardé.
+most_parts = 20000
+
+_png_start = [137 80 78 71 13 10 26 10]
+
+_png_kept = map(["IHDR" "PLTE" "IDAT" "IEND" "tRNS" "gAMA" "cHRM" "sRGB" "iCCP" "sBIT" "bKGD" "pHYs" "acTL" "fcTL" "fdAT"] bytes)
+
+_webp_kept = map(["VP8X" "VP8 " "VP8L" "ALPH" "ANIM" "ANMF" "ICCP"] bytes)
+
+fn _unreadable() = core.invalid("file" "n'est pas une image lisible")
+
+# --- Lire des octets ---
+
+fn _begins(octets expected) = len(octets) >= len(expected) and slice(octets 0 len(expected)) == expected
+
+# Ce mot est-il écrit à cette place ?
+fn _has(octets place word)
+  expected = bytes(word)
+  stop = place + len(expected)
+  stop <= len(octets) and slice(octets place stop) == expected
+end
+
+# Un nombre écrit sur plusieurs octets ; 0 s'il dépasse la fin.
+fn _number(octets place size little)
+  stop = place + size
+  if stop > len(octets) then return 0
+  part = slice(octets place stop)
+  ordered = if little then reverse(part) else part
+  fold(ordered 0 fn(sum_so_far octet) = sum_so_far * 256 + octet)
+end
+
+## Le type d'une image d'après son contenu, ou `""`.
+fn recognized(octets)
+  if _begins(octets [255 216 255]) then return "image/jpeg"
+  if _begins(octets _png_start) then return "image/png"
+  if _has(octets 0 "GIF87a") or _has(octets 0 "GIF89a") then return "image/gif"
+  if _has(octets 0 "RIFF") and _has(octets 8 "WEBP") then return "image/webp"
+  ""
+end
+
+## L'image sans ses métadonnées : `Ok(octets)`, ou une erreur 422 quand le contenu
+## n'est pas celui que le type annonce.
+fn clean(content_type octets)
+  found = recognized(octets)
+  if found != lower(content_type) then return _unreadable()
+  match found
+    "image/jpeg" -> _clean_jpeg(octets)
+    "image/png" -> _clean_png(octets)
+    "image/gif" -> _clean_gif(octets)
+    "image/webp" -> _clean_webp(octets)
+    _ -> _unreadable()
+  end
+end
+
+# --- JPEG ---
+
+# Le sens de la photo (1 à 8), que l'appareil écrit parmi les métadonnées.
+fn _orientation(segment)
+  if not _has(segment 4 "Exif") or len(segment) < 26 then return 1
+  little = segment[10] == 73
+  directory = 10 + _number(segment 14 4 little)
+  remaining = _number(segment directory 2 little)
+  entry = directory + 2
+  while remaining > 0 and entry + 12 <= len(segment) do
+    value_place = entry + 8
+    if _number(segment entry 2 little) == 274 then return _number(segment value_place 2 little)
+    entry += 12
+    remaining = remaining - 1
+  end
+  1
+end
+
+# Un bloc de métadonnées qui ne contient que le sens de la photo.
+fn _orientation_segment(turned) = [
+  255 225 0 34
+  69 120 105 102 0 0
+  77 77 0 42 0 0 0 8
+  0 1
+  1 18 0 3 0 0 0 1 0 turned 0 0
+  0 0 0 0
+]
+
+# Ce qui reste d'un bloc : lui-même, le sens de la photo seul, ou rien.
+fn _kept_segment(code segment)
+  if code == 225 then
+    turned = _orientation(segment)
+    return if turned >= 2 and turned <= 8 then _orientation_segment(turned) else []
+  end
+  # 226 garde le profil de couleurs, 238 la façon de lire les couleurs.
+  if code == 226 and not _has(segment 4 "ICC_PROFILE") then return []
+  if code >= 227 and code <= 239 and code != 238 then return []
+  if code == 254 then [] else segment
+end
+
+fn _in_scan(code) = code == 0 or (code >= 208 and code <= 215)
+
+# La fin des données de l'image qui commencent à `start` : la place du bloc suivant.
+fn _scan_end(octets start)
+  total = len(octets)
+  here = start
+  while here < total do
+    stop = if here + 512 < total then here + 512 else total
+    block = slice(octets here stop)
+    here = here + unwrap_or(index_of(block 255) len(block))
+    if here < stop then
+      if here + 1 >= total then return total
+      if not _in_scan(octets[here + 1]) then return here
+      here += 2
+    end
+  end
+  total
+end
+
+fn _finished_jpeg(kept scanned)
+  if not scanned then return _unreadable()
+  Ok(flatten(push(kept [255 217])))
+end
+
+# Ce qui suit la fin de l'image est abandonné : certains appareils y ajoutent une
+# seconde photo, avec sa propre position.
+fn _clean_jpeg(octets)
+  total = len(octets)
+  kept = [[255 216]]
+  scanned = false
+  here = 2
+  while here + 1 < total do
+    if octets[here] != 255 or len(kept) > most_parts then return _unreadable()
+    while here + 2 < total and octets[here + 1] == 255 do here += 1
+    code = octets[here + 1]
+    if code == 217 then return _finished_jpeg(kept scanned)
+    if here + 4 > total then return _unreadable()
+    stop = here + 2 + octets[here + 2] * 256 + octets[here + 3]
+    if stop > total or stop < here + 4 then return _unreadable()
+    segment = slice(octets here stop)
+    kept = push(kept _kept_segment(code segment))
+    here = stop
+    if code == 218 then
+      scan_stop = _scan_end(octets here)
+      kept = push(kept slice(octets here scan_stop))
+      here = scan_stop
+      scanned = true
+    end
+  end
+  _finished_jpeg(kept scanned)
+end
+
+# --- PNG ---
+
+fn _clean_png(octets)
+  total = len(octets)
+  kept = [_png_start]
+  here = 8
+  while here + 12 <= total do
+    stop = here + 12 + _number(octets here 4 false)
+    if stop > total or len(kept) > most_parts then return _unreadable()
+    name_place = here + 4
+    name_stop = here + 8
+    name = slice(octets name_place name_stop)
+    if here == 8 and name != bytes("IHDR") then return _unreadable()
+    if contains(_png_kept name) then kept = push(kept slice(octets here stop))
+    if name == bytes("IEND") then return Ok(flatten(kept))
+    here = stop
+  end
+  _unreadable()
+end
+
+# --- GIF ---
+
+# La taille de la table de couleurs qu'annonce un octet de réglages.
+fn _colors_size(flags) = if flags >= 128 then 3 * 2 ** (flags % 8 + 1) else 0
+
+# Où commencent les données d'une image ; la fin du fichier si elle est coupée.
+fn _gif_image_body(octets here)
+  if here + 10 > len(octets) then return len(octets)
+  here + 11 + _colors_size(octets[here + 9])
+end
+
+# La place qui suit une suite de blocs ; au-delà de la fin si elle est coupée.
+fn _blocks_end(octets start)
+  here = start
+  while here < len(octets) and octets[here] != 0 do here = here + 1 + octets[here]
+  here + 1
+end
+
+# 254 est un commentaire ; 255 une extension, gardée si elle ne règle que l'animation.
+fn _keeps_extension(octets here)
+  label = octets[here + 1]
+  word_place = here + 3
+  if label == 255 then return _has(octets word_place "NETSCAPE2.0")
+  label != 254
+end
+
+fn _clean_gif(octets)
+  total = len(octets)
+  if total < 14 then return _unreadable()
+  here = 13 + _colors_size(octets[10])
+  if here > total then return _unreadable()
+  kept = [slice(octets 0 here)]
+  while here < total do
+    code = octets[here]
+    if code == 59 then return Ok(flatten(push(kept [59])))
+    if code != 44 and code != 33 then return _unreadable()
+    body = if code == 44 then _gif_image_body(octets here) else here + 2
+    stop = _blocks_end(octets body)
+    if stop > total or len(kept) > most_parts then return _unreadable()
+    if code == 44 or _keeps_extension(octets here) then kept = push(kept slice(octets here stop))
+    here = stop
+  end
+  _unreadable()
+end
+
+# --- WebP ---
+
+fn _little_endian(number) = map([1 256 65536 16777216] fn(unit) = number // unit % 256)
+
+# L'en-tête annonce quels blocs suivent : il ne doit plus annoncer ceux qui sont retirés.
+fn _without_announcement(part)
+  if not _has(part 0 "VP8X") or len(part) < 9 then return part
+  flags = part[8]
+  remaining = flags - flags % 16 + flags % 4
+  set_at(part 8 remaining)
+end
+
+fn _clean_webp(octets)
+  total = len(octets)
+  kept = []
+  here = 12
+  while here + 8 <= total do
+    name_stop = here + 4
+    size = _number(octets name_stop 4 true)
+    stop = here + 8 + size + size % 2
+    if stop > total or len(kept) > most_parts then return _unreadable()
+    if contains(_webp_kept slice(octets here name_stop)) then kept = push(kept _without_announcement(slice(octets here stop)))
+    here = stop
+  end
+  if is_empty(kept) then return _unreadable()
+  image = flatten(kept)
+  announced = len(image) + 4
+  Ok(flatten([bytes("RIFF") _little_endian(announced) bytes("WEBP") image]))
+end
+
+# --- Vidéos ---
+
+# Après son nom, une position a deux nombres courts, puis un texte comme `+48.8577+002.295/`.
+fn _starts_with_place(part)
+  start = take(part 6)
+  len(start) == 6 and contains(["+" "-"] start[4]) and is_digit(start[5])
+end
+
+## Une vidéo dit-elle où elle a été filmée ? `content` est son contenu lu comme du texte,
+## où un octet qui n'est pas du texte devient le caractère 65533.
+fn tells_place(content)
+  if contains(content "com.apple.quicktime.location") then return true
+  parts = split(content "{char(65533)}xyz")
+  any(drop(parts 1) _starts_with_place)
+end
+
+# --- Les tests ---
+
+test "un JPEG perd sa position et ce qui suit l'image, mais garde son sens"
+  located = [
+    255 225 0 46
+    69 120 105 102 0 0
+    73 73 42 0 8 0 0 0
+    2 0
+    37 136 4 0 1 0 0 0 99 0 0 0
+    18 1 3 0 1 0 0 0 6 0 0 0
+    0 0 0 0
+  ]
+  comment = [255 254 0 4 71 80]
+  image = [255 219 0 3 1 255 218 0 3 9 1 2 255 0 3]
+  after_image = [7 7 7]
+  given = flatten([[255 216] located comment image [255 217] after_image])
+  expected = flatten([[255 216] _orientation_segment(6) image [255 217]])
+  assert_eq(clean("image/jpeg" given) Ok(expected))
+end
+
+test "un JPEG coupé avant l'image est refusé"
+  assert(is_err(clean("image/jpeg" [255 216 255 219 0 3 1])) "sans image")
+  assert(is_err(clean("image/jpeg" [255 216 255 219 9 9 1])) "un bloc trop long")
+end
+
+test "un GIF perd ses commentaires"
+  head = flatten([bytes("GIF89a") [1 0 1 0 0 0 0]])
+  image = [44 0 0 0 0 1 0 1 0 0 2 1 68 0]
+  given = flatten([head [33 254 2 71 80 0] image [59]])
+  assert_eq(clean("image/gif" given) Ok(flatten([head image [59]])))
+end
+
+test "un WebP perd ses métadonnées et ne les annonce plus"
+  picture = flatten([bytes("VP8 ") [2 0 0 0 5 6]])
+  given = flatten([
+    bytes("RIFF")
+    [0 0 0 0]
+    bytes("WEBP")
+    bytes("VP8X")
+    [10 0 0 0 12 0 0 0 0 0 0 0 0 0]
+    bytes("EXIF")
+    [2 0 0 0 1 2]
+    picture
+  ])
+  expected = flatten([
+    bytes("RIFF")
+    [32 0 0 0]
+    bytes("WEBP")
+    bytes("VP8X")
+    [10 0 0 0 0 0 0 0 0 0 0 0 0 0]
+    picture
+  ])
+  assert_eq(clean("image/webp" given) Ok(expected))
+end
+
+test "un contenu qui n'est pas celui annoncé est refusé"
+  assert(is_err(clean("image/png" [255 216 255 217])) "un JPEG annoncé comme PNG")
+  assert(is_err(clean("image/png" _png_start)) "un PNG vide")
+  assert(is_err(clean("image/gif" [])) "rien")
+end
+
+test "la position d'une vidéo est reconnue"
+  assert(tells_place("a{char(65533)}xyz....+48.8577") "la forme des téléphones Android")
+  assert(tells_place("a com.apple.quicktime.location.ISO6709 b") "la forme d'Apple")
+  assert(not tells_place("a{char(65533)}xyz et la suite") "un hasard")
+  assert(not tells_place("") "rien")
+end

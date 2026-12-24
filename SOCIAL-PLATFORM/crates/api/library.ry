@@ -1,0 +1,108 @@
+# social-api, troisième partie : tableaux d'inspiration, et droits sur ses données.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../pins/pins
+use ../privacy/privacy
+use ../media/media
+
+# --- Médias ---
+
+fn upload(req)
+  me = profiles.mine(req)?
+  received = req.multipart({max_file: media.largest_file max_files: 1})?
+  match received.files
+    [file] -> do
+      row = media.store(me file unwrap_or(core.optional(received.fields "alt") ""))?
+      json(media.view(row) 201)
+    end
+    _ -> core.invalid("file" "est obligatoire")
+  end
+end
+
+# `no-cache` : le navigateur redemande à chaque fois, car le droit de voir peut changer.
+fn show_media(req)
+  found = media.seen(profiles.viewer(req) req.params.id)?
+  answer = match media.octets_of(found)
+    Some(octets) -> binary(octets found.content_type)
+    None -> send_file(found.path) |> with_header("content-type" found.content_type)
+  end
+  answer |> with_header("cache-control" "private, no-cache")
+end
+
+# --- Tableaux ---
+
+fn create_board(req)
+  me = profiles.mine(req)?
+  board = pins.create(me core.read_object(req)?)?
+  json(pins.board_view(board) 201)
+end
+
+fn list_boards(req)
+  me = profiles.mine(req)?
+  found = core.page_after(pins.of_profile(me) pins.boards req)?
+  Ok({items: found.rows.map(pins.board_view) next: found.next})
+end
+
+fn read_board(req)
+  viewer = profiles.viewer(req)
+  board = pins.seen(viewer req.params.id)?
+  found = core.page_after(pins.of_board(board) pins.rows req)?
+  Ok({board: pins.board_view(board) items: pins.shown(viewer found.rows) next: found.next})
+end
+
+fn delete_board(req)
+  me = profiles.mine(req)?
+  pins.delete_board(pins.owned(me req.params.id)?)?
+  no_content()
+end
+
+fn share_board(req)
+  me = profiles.mine(req)?
+  board = pins.owned(me req.params.id)?
+  pins.share_with(board relationships.target(me req.params.handle)?)?
+  Ok({shared: true})
+end
+
+fn add_pin(req)
+  me = profiles.mine(req)?
+  row = pins.pin(me req.params.id core.read_object(req)?)?
+  json({id: row.public_id} 201)
+end
+
+fn remove_pin(req)
+  me = profiles.mine(req)?
+  pins.unpin(me req.params.id req.params.pin)?
+  no_content()
+end
+
+# --- Mes données ---
+
+fn export_account(req)
+  user = core.current_user(req)?
+  me = profiles.of_user(user)?
+  Ok(privacy.export(user me))
+end
+
+fn delete_account(req)
+  user = core.current_user(req)?
+  me = profiles.of_user(user)?
+  privacy.delete_account(user me core.read_object(req)?)?
+  no_content()
+end
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_post("/api/v1/media" upload)
+  |> on_get("/api/v1/media/:id" show_media)
+  |> on_post("/api/v1/pins/boards" create_board [mw.idempotency()])
+  |> on_get("/api/v1/pins/boards" list_boards)
+  |> on_get("/api/v1/pins/boards/:id" read_board)
+  |> on_delete("/api/v1/pins/boards/:id" delete_board)
+  |> on_put("/api/v1/pins/boards/:id/members/:handle" share_board)
+  |> on_post("/api/v1/pins/boards/:id/items" add_pin)
+  |> on_delete("/api/v1/pins/boards/:id/items/:pin" remove_pin)
+  |> on_get("/api/v1/accounts/me/export" export_account)
+  |> on_delete("/api/v1/accounts/me" delete_account)

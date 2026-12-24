@@ -1,0 +1,9 @@
+# SOCIAL-PLATFORM : ce que `facile` sert.
+#   facile dev      http://localhost:3000
+#   facile test     tous les tests, en mémoire
+
+use platform
+use crates/payments/provider
+use crates/identity/mailer
+
+platform.build(provider.from_env() mailer.from_env())

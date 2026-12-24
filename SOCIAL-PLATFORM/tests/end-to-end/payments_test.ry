@@ -1,0 +1,91 @@
+# Le parcours d'un paiement et de son remboursement, avec un prestataire de test.
+
+use ../../platform
+use ../../crates/core/signing
+
+secret = "un secret de test partagé avec le prestataire"
+
+shop = platform.build(Some({
+  secret: secret
+  checkout_url: "https://pay.example.com/checkout"
+  send_refund: fn(payment) = Ok(())
+}) None)
+
+broken = platform.build(Some({
+  secret: secret
+  checkout_url: "https://pay.example.com/checkout"
+  send_refund: fn(payment) = Err("pas de réseau")
+}) None)
+
+fn enter(name)
+  client.login(shop {email: "{name}@example.com" name: name})
+  assert_eq(client.patch(shop "/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn notice(id kind payment amount) = {id: id type: kind payment: payment amount: amount currency: "EUR"}
+
+fn receive(fields key)
+  body = to_json(fields)
+  client.post(shop "/api/v1/payments/events" {body: body headers: signing.signed_headers(key body)})
+end
+
+fn status_of(payment) = client.get(shop "/api/v1/payments/{payment}").json.status
+
+# Ada donne 5 euros à Grace : l'identifiant du paiement, encore en attente.
+fn tip()
+  enter("grace")
+  enter("ada")
+  made = client.post(shop "/api/v1/payments/to/grace" {json: {kind: "tip" amount: 500}})
+  assert_eq(made.status 201)
+  assert_eq(made.json.status "pending")
+  assert(starts_with(made.json.checkout_url "https://pay.example.com/checkout?") "la page du prestataire")
+  made.json.id
+end
+
+test "payer, puis rembourser"
+  payment = tip()
+  assert_eq(receive(notice("e1" "payment.paid" payment 500) secret).status 204)
+  assert_eq(status_of(payment) "paid")
+  assert_eq(client.post(shop "/api/v1/payments/{payment}/refund").status 403)
+  enter("grace")
+  assert_eq(client.post(shop "/api/v1/payments/{payment}/refund").json.status "refund_requested")
+  assert_eq(receive(notice("e2" "payment.refunded" payment 500) secret).status 204)
+  assert_eq(status_of(payment) "refunded")
+end
+
+test "un message mal signé ou d'un autre montant ne paie rien"
+  payment = tip()
+  assert_eq(receive(notice("e1" "payment.paid" payment 500) "un autre secret").status 401)
+  assert_eq(receive(notice("e1" "payment.paid" payment 1) secret).status 422)
+  assert_eq(status_of(payment) "pending")
+end
+
+test "un message reçu deux fois n'a qu'un effet"
+  payment = tip()
+  assert_eq(receive(notice("e1" "payment.paid" payment 500) secret).status 204)
+  assert_eq(receive(notice("e1" "payment.paid" payment 500) secret).status 204)
+  assert_eq(receive(notice("e2" "payment.paid" payment 500) secret).status 409)
+  assert_eq(status_of(payment) "paid")
+end
+
+test "un remboursement que le prestataire ne reçoit pas est annulé"
+  payment = tip()
+  receive(notice("e1" "payment.paid" payment 500) secret)
+  enter("grace")
+  assert_eq(client.post(broken "/api/v1/payments/{payment}/refund").status 502)
+  assert_eq(status_of(payment) "paid")
+end
+
+test "un paiement n'est vu que des deux personnes, et son montant est borné"
+  payment = tip()
+  assert_eq(client.post(shop "/api/v1/payments/to/grace" {json: {kind: "tip" amount: 0}}).status 422)
+  assert_eq(client.post(shop "/api/v1/payments/to/grace" {json: {kind: "tip" amount: 1.5}}).status 422)
+  enter("eve")
+  assert_eq(client.get(shop "/api/v1/payments/{payment}").status 404)
+end
+
+test "sans prestataire, aucune route de paiement n'existe"
+  bare = platform.build(None None)
+  assert_eq(client.get(bare "/api/v1/payments").status 404)
+end

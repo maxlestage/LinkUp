@@ -1,0 +1,41 @@
+# Créer un compte et se connecter par les vraies pages, comme un visiteur.
+
+password = "correct horse battery"
+
+fn register(email confirmation) = client.post("/register" {form: {
+  name: "Ada"
+  email: email
+  password: password
+  password_confirmation: confirmation
+}})
+
+fn log_in(email written) = client.post("/login" {form: {email: email password: written}})
+
+test "créer un compte, sortir, revenir"
+  assert_eq(client.get("/register").status 200)
+  assert_eq(register("ada@example.com" password).status 303)
+  me = client.get("/api/v1/profiles/me")
+  assert_eq(me.status 200)
+  assert_eq(me.json.display_name "Ada")
+  client.post("/logout")
+  assert_eq(client.get("/api/v1/profiles/me").status 401)
+  assert_eq(log_in("ada@example.com" "un autre mot de passe").status 422)
+  assert_eq(log_in("ada@example.com" password).status 303)
+  assert_eq(client.get("/api/v1/profiles/me").json.id me.json.id)
+end
+
+test "une adresse déjà prise ou une confirmation différente est refusée"
+  assert_eq(register("ada@example.com" "autre chose").status 422)
+  assert_eq(register("ada@example.com" password).status 303)
+  client.forget()
+  assert_eq(register("ada@example.com" password).status 422)
+end
+
+test "le profil public ne dévoile pas l'adresse e-mail"
+  register("ada@example.com" password)
+  handle = client.get("/api/v1/profiles/me").json.handle
+  client.logout()
+  shown = client.get("/api/v1/profiles/{handle}")
+  assert_eq(shown.status 200)
+  assert(not contains(shown.body "example.com") "l'adresse reste privée")
+end
