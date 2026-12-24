@@ -1,0 +1,19 @@
+# Le fournisseur d'e-mails, vu d'ici : l'adresse publique du site, et une fonction qui
+# remet un message {to subject text}. En changer ne touche aucune autre crate.
+
+use ../core/signing
+
+## Le fournisseur configuré : `Some({site_url deliver})`. Il faut les trois variables ;
+## sans elles, `None`, et aucun e-mail n'est envoyé.
+fn from_env() = match [env("MAIL_URL") env("MAIL_SECRET") env("APP_URL")]
+  [Some(url) Some(secret) Some(site_url)] -> Some({
+    site_url: site_url
+    deliver: fn(message) = _deliver(url secret message)
+  })
+  _ -> None
+end
+
+fn _deliver(url secret message)
+  body = to_json(message)
+  http_post(url body signing.signed_headers(secret body))
+end

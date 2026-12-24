@@ -1,0 +1,43 @@
+# social-search : la recherche dans les profils, les publications et les communautés.
+# Elle ne montre que ce que la personne aurait le droit d'ouvrir.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../posts/posts
+use ../groups/groups
+use ../feed/feed
+
+shortest_query = 2
+
+## Les mots cherchés (`?q=`) : `Ok(texte)` ou une erreur 422.
+fn wanted(req)
+  words = core.required_text(req.query "q" 100)?
+  if len(words) < shortest_query then core.invalid("q" "doit avoir au moins {shortest_query} caractères") else Ok(words)
+end
+
+fn find_profiles(words viewer req)
+  hidden = match viewer
+    Some(me) -> relationships.hidden_ids(me)
+    None -> []
+  end
+  found = profiles.rows
+    |> where(:searchable true)
+    |> where(:id :not_in hidden)
+    |> where_any([[:handle :contains lower(words)] [:display_name :contains words]])
+  core.page_after(found profiles.rows req)
+end
+
+## Les publications passent par le fil, donc par `posts.can_see`.
+fn find_posts(words viewer req) = feed.read_page(
+  viewer
+  posts.rows |> where_any([[:body :contains words] [:title :contains words]])
+  req
+)
+
+## Une communauté sur invitation n'apparaît jamais dans la recherche.
+fn find_groups(words req) = core.page_after(
+  groups.rows |> where(:visibility "!=" "invitation") |> where_any([[:name :contains words] [:about :contains words]])
+  groups.rows
+  req
+)

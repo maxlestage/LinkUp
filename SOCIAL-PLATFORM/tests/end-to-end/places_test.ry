@@ -1,0 +1,155 @@
+# Les parcours des communautés et des tableaux, par l'API et par le site.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn made(path fields)
+  response = client.post(path {json: fields})
+  assert_eq(response.status 201)
+  response.json
+end
+
+fn shown(path)
+  response = client.get(path)
+  assert_eq(response.status 200)
+  response.body
+end
+
+fn bodies(path) = client.get(path).json.items.map(fn(post) = post.body)
+
+test "une publication de communauté ne se lit qu'avec la communauté"
+  enter("grace")
+  enter("ada")
+  group = made("/api/v1/groups" {name: "Privée" visibility: "private"}).id
+  post = made("/api/v1/posts" {body: "entre nous" community: group audience: "public"})
+  assert_eq([post.audience post.community.name] ["community" "Privée"])
+  enter("grace")
+  assert_eq(client.get("/api/v1/posts/{post.id}").status 404)
+  assert_eq(bodies("/api/v1/groups/{group}/posts") [])
+  assert_eq(client.get("/api/v1/groups/{group}/members").status 403)
+  client.put("/api/v1/groups/{group}/membership")
+  assert_eq(client.get("/api/v1/posts/{post.id}").status 404)
+  enter("ada")
+  client.put("/api/v1/groups/{group}/members/grace/invitation")
+  enter("grace")
+  assert_eq(client.get("/api/v1/posts/{post.id}").status 200)
+  assert_eq(bodies("/api/v1/feed/communities") ["entre nous"])
+  client.logout()
+  assert_eq(bodies("/api/v1/feed/chronological") [])
+end
+
+test "il faut être membre pour publier, et une publication ne change pas de communauté"
+  enter("ada")
+  group = made("/api/v1/groups" {name: "Ouverte"}).id
+  own = made("/api/v1/posts" {body: "ailleurs"}).id
+  assert_eq(client.patch("/api/v1/posts/{own}" {json: {audience: "community"}}).status 422)
+  assert_eq(client.post("/api/v1/posts" {json: {body: "où ?" audience: "community"}}).status 422)
+  inside = made("/api/v1/posts" {body: "ici" community: group}).id
+  assert_eq(client.patch("/api/v1/posts/{inside}" {json: {audience: "public"}}).status 422)
+  enter("eve")
+  assert_eq(client.post("/api/v1/posts" {json: {body: "coucou" community: group}}).status 403)
+  assert_eq(client.get("/api/v1/posts/{inside}").status 200)
+end
+
+test "la modération retire une publication, que son auteur garde"
+  enter("ada")
+  group = made("/api/v1/groups" {name: "Rythme"}).id
+  enter("grace")
+  client.put("/api/v1/groups/{group}/membership")
+  post = made("/api/v1/posts" {body: "hors sujet" community: group}).id
+  assert_eq(client.delete("/api/v1/groups/{group}/posts/{post}").status 403)
+  enter("ada")
+  assert_eq(client.delete("/api/v1/groups/{group}/posts/{post}").status 204)
+  assert_eq(client.get("/api/v1/posts/{post}").status 404)
+  enter("grace")
+  assert_eq(client.get("/api/v1/posts/{post}").json.audience "private")
+end
+
+test "transmettre une communauté permet de la quitter"
+  enter("ada")
+  group = made("/api/v1/groups" {name: "Rythme"}).id
+  enter("grace")
+  client.put("/api/v1/groups/{group}/membership")
+  assert_eq(client.put("/api/v1/groups/{group}/members/ada/ownership").status 403)
+  enter("ada")
+  assert_eq(client.put("/api/v1/groups/{group}/members/grace/ownership").status 200)
+  assert_eq(client.delete("/api/v1/groups/{group}/membership").status 204)
+  enter("grace")
+  assert_eq(client.delete("/api/v1/groups/{group}/membership").status 409)
+end
+
+test "une invitation prévient la personne, une exclusion se lève"
+  enter("grace")
+  enter("ada")
+  group = made("/api/v1/groups" {name: "Secrète" visibility: "invitation"}).id
+  client.put("/api/v1/groups/{group}/members/grace/invitation")
+  enter("grace")
+  kinds = client.get("/api/v1/notifications").json.items.map(fn(notice) = notice.kind)
+  assert(contains(kinds "group_invitation") "l'invitation est notifiée")
+  assert_eq(client.get("/api/v1/groups").json.items.map(fn(found) = found.id) [group])
+  client.put("/api/v1/groups/{group}/membership")
+  enter("ada")
+  client.put("/api/v1/groups/{group}/members/grace/ban")
+  assert_eq(client.delete("/api/v1/groups/{group}/members/grace/ban").status 204)
+  assert_eq(client.delete("/api/v1/groups/{group}/members/grace/ban").status 404)
+end
+
+test "créer une communauté depuis le site, y entrer et y publier"
+  enter("ada")
+  opened = client.post("/groups" {form: {name: "Jardin" about: "Des plantes" rules: "Être aimable" visibility: "private"}})
+  assert_eq(opened.status 303)
+  path = opened.headers.location
+  enter("grace")
+  assert(contains(shown("/groups?q=jardin") "Des plantes") "la recherche la trouve")
+  assert_eq(client.post("{path}/enter").status 303)
+  assert(contains(shown(path) "attend l'accord") or contains(shown(path) "Annuler ma demande") "la demande attend")
+  enter("ada")
+  assert(contains(shown("{path}/members") "demande à entrer") "la demande est montrée")
+  assert_eq(client.post("{path}/members/grace/accept").status 303)
+  assert_eq(client.post("{path}/members/grace/role" {form: {role: "moderator"}}).status 303)
+  enter("grace")
+  group = replace(path "/groups/" "")
+  assert(contains(shown("/new?community={group}") "Jardin") "la communauté est proposée")
+  assert_eq(client.post("/new" {multipart: {body: "mes tomates" community: group comments_allowed: "on"}}).status 303)
+  assert(contains(shown(path) "mes tomates") "la publication est dans la communauté")
+  assert_eq(client.post("{path}/leave").status 303)
+  assert(not contains(shown(path) "mes tomates") "qui est parti ne lit plus")
+end
+
+test "créer un tableau et épingler depuis le site"
+  enter("ada")
+  post = made("/api/v1/posts" {body: "une cabane"}).id
+  opened = client.post("/boards" {form: {name: "Idées"}})
+  assert_eq(opened.status 303)
+  path = opened.headers.location
+  board = replace(path "/boards/" "")
+  assert(contains(shown("/posts/{post}") "Idées") "le tableau est proposé")
+  assert_eq(client.post("/posts/{post}/pin" {form: {board: board note: "à garder"}}).status 303)
+  assert_eq(client.post("/posts/{post}/pin" {form: {board: board note: "encore"}}).status 409)
+  assert(contains(shown(path) "une cabane") "la publication est épinglée")
+  assert(contains(shown(path) "à garder") "avec sa note")
+  assert_eq(client.post("{path}/items" {form: {link: "https://example.com/a" note: ""}}).status 303)
+  assert_eq(client.post("{path}/items" {form: {link: "https://example.com/b" note: ""}}).status 303)
+  assert_eq(client.post("{path}/items" {form: {link: "javascript:x" note: ""}}).status 422)
+  pin = client.get("/api/v1/pins/boards/{board}").json.items[-1].id
+  assert_eq(client.post("{path}/items/{pin}/delete").status 303)
+  assert(not contains(shown(path) "une cabane") "l'épingle est retirée")
+  assert_eq(client.post("{path}/delete").status 303)
+  assert_eq(client.get(path).status 404)
+end
+
+test "partager un tableau depuis le site"
+  enter("grace")
+  enter("ada")
+  path = client.post("/boards" {form: {name: "Secret" private: "on"}}).headers.location
+  enter("grace")
+  assert_eq(client.get(path).status 404)
+  enter("ada")
+  assert_eq(client.post("{path}/members" {form: {handle: "@grace"}}).status 303)
+  enter("grace")
+  assert_eq(client.post("{path}/items" {form: {link: "https://example.com" note: ""}}).status 303)
+  assert_eq(client.post("{path}/delete").status 403)
+end

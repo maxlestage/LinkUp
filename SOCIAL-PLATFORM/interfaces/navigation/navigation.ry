@@ -1,0 +1,75 @@
+# La structure de chaque page : en-tête, navigation, contenu, panneau de découverte.
+# Le même HTML sert au téléphone et à l'ordinateur ; site.css en change la disposition.
+# `context` est l'enregistrement que fait applications/web/kit.ry pour chaque requête.
+
+use ../components/components
+
+fn _link(context path caption) = a({
+  href: path
+  "aria-current": if path == context.here then "page" else ()
+} caption)
+
+## L'accueil d'une personne : ses abonnements, ou tout ce qui est public sans connexion.
+fn home_path(viewer) = if is_some(viewer) then "/feed/following" else "/feed/chronological"
+
+fn _profile_path(viewer) = match viewer
+  Some(me) -> "/profiles/{me.handle}"
+  None -> "/login"
+end
+
+fn _bar(context) = nav({class: "bar" "aria-label": context.t.navigation} [
+  _link(context home_path(context.viewer) context.t.home)
+  _link(context "/search" context.t.discover)
+  _link(context "/new" context.t.create)
+  _link(context "/feed/videos" context.t.videos)
+  _link(context _profile_path(context.viewer) context.t.profile)
+])
+
+fn _notifications_caption(context) = if context.unseen == 0
+  then context.t.notifications
+  else "{context.t.notifications} ({context.unseen})"
+
+fn _account(context) = match context.viewer
+  Some(_) -> div({class: "row account"} [
+    _link(context "/messages" context.t.messages)
+    _link(context "/groups" context.t.groups)
+    _link(context "/boards" context.t.boards)
+    _link(context "/notifications" _notifications_caption(context))
+    _link(context "/settings" context.t.settings)
+    (if context.moderator then _link(context "/moderation" context.t.moderation) else ())
+    components.post_button("/logout" context.t.log_out)
+  ])
+  None -> div({class: "row account"} [
+    a({href: "/login"} context.t.log_in)
+    a({class: "button" href: "/register"} context.t.register)
+  ])
+end
+
+fn _feeds(context) = entries(context.t.modes).map(fn(pair) = _link(context "/feed/{pair[0]}" pair[1]))
+
+## Les fils, au-dessus du contenu.
+fn tabs(context) = nav({class: "tabs" "aria-label": context.t.feeds} _feeds(context))
+
+## Une page entière. `status_code` est 200, ou celui d'un refus. Les pages montrent
+## des contenus de personnes : aucune n'est proposée aux moteurs de recherche.
+fn layout(context title contents status_code) = page({
+  title: title
+  lang: context.t.code
+  theme: true
+  css: ["/static/site.css"]
+  noindex: true
+  status: status_code
+} [
+  a({class: "skip" href: "#content"} context.t.skip)
+  header({class: "top"} [
+    form({class: "find" role: "search" method: "get" action: "/search"} [
+      h("input" {type: "search" name: "q" "aria-label": context.t.search placeholder: context.t.search})
+    ])
+    _account(context)
+  ])
+  div({class: "columns"} [
+    _bar(context)
+    main({id: "content"} [h1(title) contents])
+    aside({class: "side" "aria-label": context.t.discover} [h2(context.t.discover) _feeds(context)])
+  ])
+])

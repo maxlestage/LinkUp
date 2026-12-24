@@ -1,0 +1,9 @@
+# Les données locales, les envois et les réglages ne vont jamais dans Git.
+data/
+uploads/
+# Ce que restore.sh met de côté avant de remplacer les fichiers envoyés.
+uploads.before-restore-*/
+backups/
+*.db
+*.facile
+.env

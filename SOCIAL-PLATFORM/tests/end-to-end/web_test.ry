@@ -1,0 +1,122 @@
+# Les parcours du site : ses pages et ses formulaires, comme un navigateur les envoie.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+# Une vraie image PNG d'un point, sans métadonnées.
+small_png = [
+  137 80 78 71 13 10 26 10
+  0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137
+  0 0 0 10 73 68 65 84 120 156 99 0 1 0 0 5 0 1 13 10 45 180
+  0 0 0 0 73 69 78 68 174 66 96 130
+]
+
+# Publie par le formulaire et donne le chemin de la publication.
+fn published(fields)
+  made = client.post("/new" {multipart: {comments_allowed: "on" sharing_allowed: "on" ..fields}})
+  assert_eq(made.status 303)
+  made.headers.location
+end
+
+fn shown(path)
+  response = client.get(path)
+  assert_eq(response.status 200)
+  response.body
+end
+
+test "chaque page répond, avec un lien vers son contenu"
+  enter("ada")
+  for path in ["/feed/chronological" "/feed/following" "/feed/friends" "/feed/videos" "/feed/inspirations" "/new" "/search" "/search?q=ada" "/notifications" "/settings" "/profiles/ada"] do
+    body = shown(path)
+    assert(contains(body "href=\"#content\"") "le lien d'évitement de {path}")
+    assert(contains(body "id=\"content\"") "le contenu de {path}")
+  end
+  assert_eq(client.get("/static/site.css").status 200)
+  assert_eq(client.get("/manifest.webmanifest").status 200)
+end
+
+test "un visiteur lit ce qui est public, et se connecte pour le reste"
+  enter("ada")
+  path = published({body: "bonjour le site"})
+  client.logout()
+  assert(contains(shown("/feed/chronological") "bonjour le site") "le fil public")
+  assert(contains(shown(path) "bonjour le site") "la publication")
+  for closed in ["/new" "/settings" "/notifications" "/feed/following"] do
+    sent = client.get(closed)
+    assert_eq(sent.status 303)
+    assert(starts_with(sent.headers.location "/login") "{closed} demande une connexion")
+  end
+  assert_eq(client.post("/new" {multipart: {body: "sans compte"}}).status 303)
+  assert(not contains(shown("/feed/chronological") "sans compte") "rien n'est publié")
+end
+
+test "réagir, commenter, partager et supprimer depuis le site"
+  enter("ada")
+  path = published({body: "bonjour"})
+  enter("grace")
+  assert_eq(client.post("{path}/reaction" {form: {kind: "love"}}).status 303)
+  assert_eq(client.post("{path}/comments" {form: {body: "bravo Ada"}}).status 303)
+  assert_eq(client.post("{path}/share").status 303)
+  assert(contains(shown(path) "bravo Ada") "le commentaire")
+  assert_eq(client.post("{path}/delete").status 404)
+  enter("ada")
+  assert(contains(shown("/notifications") "a commenté votre publication") "la notification")
+  assert_eq(client.post("{path}/delete").status 303)
+  assert_eq(client.get(path).status 404)
+end
+
+test "publier une photo depuis le site"
+  enter("ada")
+  path = published({alt: "une plage" file: {filename: "plage.png" content_type: "image/png" body: small_png}})
+  body = shown(path)
+  assert(contains(body "/api/v1/media/") "la photo")
+  assert(contains(body "une plage") "sa description")
+  refused = client.post("/new" {multipart: {file: {filename: "x.svg" content_type: "image/svg+xml" body: [60 115]}}})
+  assert_eq(refused.status 415)
+end
+
+test "ce qu'une personne écrit n'est jamais du HTML"
+  enter("ada")
+  body = shown(published({body: "<script>alert(1)</script>"}))
+  assert(not contains(body "<script>alert(1)") "le texte est échappé")
+end
+
+test "suivre, puis bloquer, depuis un profil"
+  enter("ada")
+  published({body: "pour mes abonnés" audience: "followers"})
+  enter("grace")
+  assert(not contains(shown("/profiles/ada") "pour mes abonnés") "avant l'abonnement")
+  assert_eq(client.post("/profiles/ada/follow").status 303)
+  assert(contains(shown("/profiles/ada") "pour mes abonnés") "après l'abonnement")
+  assert_eq(client.post("/profiles/ada/block").status 303)
+  assert_eq(client.get("/profiles/ada").status 404)
+end
+
+test "les réglages changent le profil et la langue"
+  enter("ada")
+  sent = {display_name: "Ada L." handle: "ada_l" bio: "Des nombres" location: "" language: "en" private: "on"}
+  assert_eq(client.post("/settings" {form: sent}).status 303)
+  me = client.get("/api/v1/profiles/me").json
+  assert_eq([me.handle me.private me.searchable] ["ada_l" true false])
+  assert(contains(shown("/new") "Who can see it") "l'interface est en anglais")
+  assert_eq(client.post("/settings" {form: {..sent handle: "a b"}}).status 422)
+end
+
+test "un compte banni ne peut plus écrire depuis le site, mais peut partir"
+  enter("ada")
+  path = published({body: "à signaler"})
+  enter("grace")
+  assert_eq(client.post("{path}/report" {form: {reason: "spam"}}).status 303)
+  client.login({email: "alan@example.com" name: "alan" admin: true})
+  report = client.get("/api/v1/moderation/reports").json.items[0].id
+  decided = client.post("/api/v1/moderation/reports/{report}/decision" {json: {action: "ban" explanation: "publicité"}})
+  assert_eq(decided.status 200)
+  client.login("ada@example.com")
+  assert_eq(client.post("/new" {multipart: {body: "encore"}}).status 403)
+  assert_eq(client.post("/settings/delete" {form: {confirm: "autre"}}).status 422)
+  assert_eq(client.post("/settings/delete" {form: {confirm: "ada"}}).status 303)
+  assert_eq(client.get("/profiles/ada").status 404)
+end

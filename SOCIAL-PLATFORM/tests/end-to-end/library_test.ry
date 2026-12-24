@@ -1,0 +1,110 @@
+# Les parcours des tableaux, des droits sur ses données et des sanctions.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+fn made(path fields)
+  response = client.post(path {json: fields})
+  assert_eq(response.status 201)
+  response.json
+end
+
+test "épingler une publication ne la copie pas"
+  enter("ada")
+  post = made("/api/v1/posts" {body: "une idée"}).id
+  enter("grace")
+  board = made("/api/v1/pins/boards" {name: "Idées"}).id
+  made("/api/v1/pins/boards/{board}/items" {post: post note: "à garder"})
+  made("/api/v1/pins/boards/{board}/items" {link: "https://example.com"})
+  assert_eq(len(client.get("/api/v1/pins/boards/{board}").json.items) 2)
+  assert_eq(client.post("/api/v1/pins/boards/{board}/items" {json: {link: "javascript:x"}}).status 422)
+  enter("ada")
+  client.patch("/api/v1/posts/{post}" {json: {audience: "private"}})
+  enter("grace")
+  assert_eq(len(client.get("/api/v1/pins/boards/{board}").json.items) 1)
+end
+
+test "un tableau privé ne se montre qu'à ceux qui le remplissent"
+  enter("grace")
+  enter("ada")
+  board = made("/api/v1/pins/boards" {name: "Secret" private: true}).id
+  enter("grace")
+  assert_eq(client.get("/api/v1/pins/boards/{board}").status 404)
+  enter("ada")
+  assert_eq(client.put("/api/v1/pins/boards/{board}/members/grace").status 200)
+  enter("grace")
+  made("/api/v1/pins/boards/{board}/items" {link: "https://example.com"})
+  assert_eq(client.delete("/api/v1/pins/boards/{board}").status 403)
+end
+
+test "l'export contient ce que la personne a écrit"
+  enter("ada")
+  made("/api/v1/posts" {body: "à moi" audience: "private"})
+  exported = client.get("/api/v1/accounts/me/export")
+  assert_eq(exported.status 200)
+  assert_eq(exported.json.account.email "ada@example.com")
+  assert_eq(exported.json.posts.map(fn(post) = post.body) ["à moi"])
+  client.logout()
+  assert_eq(client.get("/api/v1/accounts/me/export").status 401)
+end
+
+test "supprimer son compte efface ses contenus et transmet ses communautés"
+  enter("ada")
+  post = made("/api/v1/posts" {body: "bientôt parti"}).id
+  shared = made("/api/v1/groups" {name: "Partagée"}).id
+  alone = made("/api/v1/groups" {name: "Seule"}).id
+  enter("grace")
+  client.put("/api/v1/groups/{shared}/membership")
+  enter("ada")
+  assert_eq(client.delete("/api/v1/accounts/me" {json: {confirm: "grace"}}).status 422)
+  assert_eq(client.delete("/api/v1/accounts/me" {json: {confirm: "ada"}}).status 204)
+  assert_eq(client.get("/api/v1/profiles/me").status 401)
+  assert_eq(client.get("/api/v1/profiles/ada").status 404)
+  assert_eq(client.get("/api/v1/posts/{post}").status 404)
+  assert_eq(client.get("/api/v1/groups/{alone}").status 404)
+  enter("grace")
+  assert_eq(client.delete("/api/v1/groups/{shared}/membership").status 409)
+end
+
+test "un compte suspendu lit et conteste, mais n'écrit plus"
+  enter("ada")
+  enter("grace")
+  made("/api/v1/moderation/reports" {handle: "ada" reason: "harassment"})
+  client.login({email: "alan@example.com" name: "alan" admin: true})
+  report = client.get("/api/v1/moderation/reports").json.items[0].id
+  decided = client.post("/api/v1/moderation/reports/{report}/decision" {json: {
+    action: "suspend"
+    explanation: "insultes"
+    ends_at: "2999-01-01T00:00:00Z"
+  }})
+  assert_eq(decided.status 200)
+  client.login({email: "ada@example.com" name: "ada"})
+  assert_eq(client.post("/api/v1/posts" {json: {body: "encore moi"}}).status 403)
+  assert_eq(client.get("/api/v1/feed/chronological").status 200)
+  appeal = client.put("/api/v1/moderation/decisions/{decided.json.id}/appeal" {json: {message: "je m'excuse"}})
+  assert_eq(appeal.status 200)
+end
+
+test "une date qui n'est pas en UTC est refusée, un champ nul est ignoré"
+  enter("ada")
+  late = client.post("/api/v1/posts" {json: {body: "plus tard" publish_at: "2999-01-01T00:00:00+02:00"}})
+  assert_eq(late.status 422)
+  assert_eq(made("/api/v1/posts" {body: "sans titre" title: None}).title "")
+end
+
+test "un réglage vide ne casse ni le profil ni le fil"
+  enter("ada")
+  for name in ["private" "kind" "language"] do
+    assert_eq(client.patch("/api/v1/profiles/me" {json: from_entries([[name None]])}).status 422)
+    assert_eq(client.patch("/api/v1/profiles/me" {json: from_entries([[name ""]])}).status 422)
+  end
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {bio: ""}}).json.bio "")
+  post = made("/api/v1/posts" {body: "tout simple" audience: "" comments_allowed: ""})
+  assert_eq([post.title post.link post.audience] ["" "" "public"])
+  assert_eq(post.comments_allowed true)
+  client.logout()
+  assert_eq(client.get("/api/v1/feed/chronological").json.items[0].body "tout simple")
+end

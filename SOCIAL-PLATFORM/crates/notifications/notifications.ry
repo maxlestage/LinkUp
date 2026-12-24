@@ -1,0 +1,96 @@
+# social-notifications : ce qui est arrivé à une personne, et ce qu'elle veut en savoir.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../posts/posts
+
+kinds = ["follow" "follow_request" "friend_request" "friend_accepted" "reaction" "comment" "reply" "mention" "share" "quote" "group_invitation" "security"]
+
+## Une alerte de sécurité ne peut pas être coupée.
+always_on = ["security"]
+
+rows = model("notifications" {
+  public_id: field(:uuid {required: true unique: true})
+  recipient: belongs_to("profiles" {on_delete: :cascade})
+  actor: belongs_to("profiles" {on_delete: :cascade})
+  post: belongs_to("posts" {on_delete: :cascade})
+  kind: field(:text {required: true one_of: kinds})
+  seen: field(:bool {default: false})
+} {index: [[:recipient :seen]]})
+
+## Les sortes de notifications qu'une personne ne veut pas recevoir.
+preferences = model("notification_preferences" {
+  profile: belongs_to("profiles" {on_delete: :cascade})
+  muted: field(:json {default: []})
+} {unique: [[:profile]]})
+
+fn muted(profile) = match preferences |> where(:profile_id profile.id) |> db.first
+  Some(kept) -> kept.muted
+  None -> []
+end
+
+fn set_muted(profile wanted)
+  if type_of(wanted) != "List" then return core.invalid("muted" "doit être une liste")
+  for kind in wanted do
+    if not contains(kinds kind) then return core.invalid("muted" "contient une sorte inconnue")
+    if contains(always_on kind) then return core.invalid("muted" "les alertes de sécurité restent actives")
+  end
+  match preferences |> where(:profile_id profile.id) |> db.first
+    Some(kept) -> db.update(preferences kept.id {muted: unique(wanted)})
+    None -> db.insert(preferences {profile_id: profile.id muted: unique(wanted)})
+  end
+end
+
+fn _wanted(recipient actor kind) = recipient.id != actor.id
+  and not contains(muted(recipient) kind)
+  and not relationships.blocked_between(recipient actor)
+
+fn _same(recipient actor kind post_id) = rows
+  |> where(:recipient_id recipient.id)
+  |> where(:actor_id actor.id)
+  |> where(:kind kind)
+  |> where(:post_id post_id)
+  |> where(:seen false)
+
+## Prévient `recipient`. Le même événement répété ne donne qu'une notification
+## tant qu'elle n'est pas lue. `post_id` est `Some(id)` ou `None`.
+fn notify(recipient actor kind post_id)
+  if not _wanted(recipient actor kind) then return Ok(None)
+  if db.exists(_same(recipient actor kind post_id)) then return Ok(None)
+  made = db.insert(rows {recipient_id: recipient.id actor_id: actor.id kind: kind post_id: post_id})?
+  Ok(Some(made))
+end
+
+# Prévient une personne mentionnée, seulement si elle peut voir la publication.
+fn _tell(me post handle) = match profiles.by_handle(handle)
+  Ok(person) -> if posts.is_live(post) and posts.can_see(Some(person) post me)
+    then notify(person me "mention" Some(post.id))
+    else Ok(None)
+  Err(_) -> Ok(None)
+end
+
+## Prévient les personnes mentionnées dans une publication.
+fn tell_mentioned(me post)
+  for handle in posts.mentions(core.or_empty(post.body)) do
+    _tell(me post handle)?
+  end
+  Ok(true)
+end
+
+fn of_profile(profile) = rows |> where(:recipient_id profile.id)
+
+fn unseen(profile) = db.count(of_profile(profile) |> where(:seen false))
+
+fn mark_all_seen(profile) = db.update_where(of_profile(profile) |> where(:seen false) {seen: true})
+
+fn view(row) = {
+  id: row.public_id
+  kind: row.kind
+  seen: row.seen
+  created_at: row.created_at
+  actor: match db.find(profiles.rows row.actor_id)
+    Some(actor) -> profiles.summary_view(actor)
+    None -> None
+  end
+}

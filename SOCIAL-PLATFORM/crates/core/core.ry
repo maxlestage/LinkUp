@@ -1,0 +1,171 @@
+# social-core : les types et les règles communes à toutes les crates.
+# Cette crate ne dépend d'aucune autre, et ne définit aucune table.
+
+## La taille d'une page de résultats quand le client n'en demande pas.
+default_page_size = 20
+
+## La plus grande page qu'un client peut demander.
+max_page_size = 50
+
+# --- Les erreurs, dans un seul format : {status error} ---
+
+fn unauthorized() = Err({status: 401 error: "connectez-vous d'abord"})
+
+fn forbidden(reason) = Err({status: 403 error: reason})
+
+fn missing(what) = Err({status: 404 error: "{what} introuvable"})
+
+fn conflict(reason) = Err({status: 409 error: reason})
+
+## Une entrée refusée, avec le champ en cause.
+fn invalid(name reason) = Err({status: 422 error: "{name} : {reason}" fields: from_entries([[name reason]])})
+
+# --- La requête ---
+
+## L'utilisateur connecté : `Ok(utilisateur)`, ou l'erreur 401 que `?` renvoie.
+fn current_user(req) = match req.user()
+  Some(user) -> Ok(user)
+  None -> unauthorized()
+end
+
+## Le corps JSON, qui doit être un objet : `Ok(enregistrement)` ou une erreur 400.
+fn read_object(req) = match req.json()
+  Ok(value) -> if type_of(value) == "Record" then Ok(value) else Err({status: 400 error: "le corps doit être un objet JSON"})
+  Err(_) -> Err({status: 400 error: "le corps n'est pas du JSON valide"})
+end
+
+## Une valeur vide : `null`, ou un texte sans rien d'autre que des espaces. La base
+## garde les deux de la même façon, comme une valeur absente.
+fn is_unset(value) = value == None or (type_of(value) == "Text" and trim(value) == "")
+
+## Un champ facultatif : absent, `null` ou vide, il vaut `None`.
+fn optional(fields name) = match get(fields name)
+  Some(value) -> if is_unset(value) then None else Some(value)
+  None -> None
+end
+
+## Un texte facultatif lu dans la base, où un texte vide se relit `None`.
+fn or_empty(value) = match value
+  None -> ""
+  written -> written
+end
+
+## Un texte obligatoire, sans espaces autour, de 1 à `longest` caractères.
+fn required_text(fields name longest) = match optional(fields name)
+  Some(value) -> checked_text(value name longest)
+  None -> invalid(name "est obligatoire")
+end
+
+fn checked_text(value name longest)
+  if type_of(value) != "Text" then return invalid(name "doit être un texte")
+  cleaned = trim(value)
+  if cleaned == "" then return invalid(name "est obligatoire")
+  if len(cleaned) > longest then return invalid(name "doit tenir en {longest} caractères")
+  Ok(cleaned)
+end
+
+## Un instant facultatif : `Ok(Some(texte))`, `Ok(None)` ou une erreur 422. Il est
+## toujours en UTC, car ces textes sont comparés entre eux tels quels.
+fn optional_instant(fields name) = match optional(fields name)
+  None -> Ok(None)
+  Some(value) -> if type_of(value) == "Text" and matches(value "\\d\\d\\d\\d-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ")
+    then Ok(Some(value))
+    else invalid(name "doit être un instant UTC, comme 2026-10-19T08:30:00Z")
+end
+
+## Le résultat de `db.delete`, un Bool ou `Err(...)`, en un Result que `?` comprend.
+fn deleted(result) = match result
+  Err(refusal) -> Err(refusal)
+  _ -> Ok(true)
+end
+
+# --- Les identifiants publics ---
+# Chaque table garde un `id` interne, un nombre, qui ne sort jamais de l'API :
+# les clients ne voient que `public_id`, un UUID tiré au hasard.
+
+## Est-ce un UUID bien formé ?
+fn is_public_id(value)
+  if type_of(value) != "Text" then return false
+  parts = split(lower(value) "-")
+  map(parts len) == [8 4 4 4 12] and all(parts fn(part) = matches(part "[0-9a-f]+"))
+end
+
+## La ligne qui a cet identifiant public : `Ok(ligne)` ou une erreur 404.
+fn by_public_id(table value what)
+  if not is_public_id(value) then return missing(what)
+  match table |> where(:public_id lower(value)) |> db.first
+    Some(found) -> Ok(found)
+    None -> missing(what)
+  end
+end
+
+# --- La pagination par curseur ---
+
+## Le nombre de lignes demandé par `?limit=`, entre 1 et `max_page_size`.
+fn page_size(req) = match get(req.query "limit")
+  Some(written) -> constrain(unwrap_or(parse_int(written) default_page_size) 1 max_page_size)
+  None -> default_page_size
+end
+
+## Une page de lignes, de la plus récente à la plus ancienne. Le curseur
+## (`?cursor=`) est l'identifiant public de la dernière ligne déjà reçue : des
+## lignes ajoutées entre deux pages n'en décalent aucune.
+fn page_after(rows table req)
+  wanted = page_size(req)
+  from = match get(req.query "cursor")
+    Some(cursor) -> rows |> where(:id "<" by_public_id(table cursor "curseur")?.id)
+    None -> rows
+  end
+  found = from |> order_by(:id :desc) |> limit(wanted + 1) |> db.all
+  shown = take(found wanted)
+  following = if len(found) > wanted then Some(shown[-1].public_id) else None
+  Ok({rows: shown next: following})
+end
+
+# --- Le temps ---
+
+## Un instant (des secondes depuis 1970) en texte ISO 8601, en UTC, comme les
+## champs `:datetime` des modèles : ces textes se comparent dans l'ordre du temps.
+fn instant(seconds) = format_date(add_seconds({year: 1970 month: 1 day: 1 hour: 0 minute: 0 second: 0 offset: 0} seconds))
+
+## L'instant présent, en UTC, décalé de `seconds` secondes.
+fn from_now(seconds) = instant(int(time()) + seconds)
+
+test "les instants sont écrits en UTC"
+  assert_eq(instant(0) "1970-01-01T00:00:00Z")
+  assert_eq(instant(86400) "1970-01-02T00:00:00Z")
+  assert(from_now(60) > from_now(0) "l'ordre des textes est celui du temps")
+end
+
+test "un instant reçu est en UTC"
+  assert_eq(optional_instant({at: "2026-10-19T08:30:00Z"} "at") Ok(Some("2026-10-19T08:30:00Z")))
+  assert_eq(optional_instant({} "at") Ok(None))
+  assert(is_err(optional_instant({at: "2026-10-19T08:30:00+02:00"} "at")) "un décalage est refusé")
+  assert(is_err(optional_instant({at: 12} "at")) "un nombre est refusé")
+end
+
+test "un champ vide vaut un champ absent"
+  assert_eq(optional({} "a") None)
+  assert_eq(optional({a: None} "a") None)
+  assert_eq(optional({a: "  "} "a") None)
+  assert_eq(optional({a: false} "a") Some(false))
+  assert_eq(optional({a: "x"} "a") Some("x"))
+  assert_eq(or_empty(None) "")
+  assert_eq(or_empty("x") "x")
+end
+
+test "un identifiant public est un UUID"
+  assert(is_public_id(uuid()) "un UUID")
+  assert(not is_public_id("42") "un identifiant interne est refusé")
+  assert(not is_public_id("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz") "des chiffres hexadécimaux seulement")
+  assert(not is_public_id(42) "un nombre est refusé")
+end
+
+test "un texte obligatoire est nettoyé et borné"
+  assert_eq(required_text({name: "  Ada "} "name" 10) Ok("Ada"))
+  assert(is_err(required_text({} "name" 10)) "absent")
+  assert(is_err(required_text({name: None} "name" 10)) "null")
+  assert(is_err(required_text({name: "   "} "name" 10)) "vide")
+  assert(is_err(required_text({name: 3} "name" 10)) "pas un texte")
+  assert(is_err(required_text({name: "trop long"} "name" 3)) "trop long")
+end

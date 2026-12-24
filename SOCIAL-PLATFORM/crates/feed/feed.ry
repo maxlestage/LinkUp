@@ -1,0 +1,113 @@
+# social-feed : les fils d'actualité.
+# Chaque publication d'un fil passe par `posts.can_see` : un mode choisit des
+# publications, il n'accorde jamais le droit de les voir.
+
+use ../core/core
+use ../posts/posts
+use ../relationships/relationships
+use ../groups/groups
+
+## Les modes proposés, avec ce que chacun montre.
+modes = {
+  chronological: "Toutes les publications que vous pouvez voir, par date"
+  following: "Les comptes que vous suivez, par date"
+  friends: "Vos amis, par date"
+  videos: "Les vidéos, par date"
+  inspirations: "Les photos et les galeries, par date"
+  communities: "Les communautés dont vous êtes membre, par date"
+}
+
+_batch = 50
+
+_most_batches = 10
+
+# Les publications d'une liste d'auteurs.
+fn _by(authors) = posts.rows |> where(:author_id :in authors)
+
+fn _of_kinds(kinds) = posts.rows |> where(:kind :in kinds)
+
+# Les modes personnels demandent une connexion : sans elle, l'erreur 401.
+fn _personal(viewer choose) = match viewer
+  Some(me) -> Ok(choose(me))
+  None -> core.unauthorized()
+end
+
+## La requête d'un mode : `Ok(requête)`, 401 ou 404.
+fn source(mode viewer) = match mode
+  "chronological" -> Ok(posts.rows)
+  "following" -> _personal(viewer fn(me) = _by([me.id ..relationships.followed_ids(me)]))
+  "friends" -> _personal(viewer fn(me) = _by([me.id ..relationships.friend_ids(me)]))
+  "videos" -> Ok(_of_kinds(["short_video" "long_video"]))
+  "inspirations" -> Ok(_of_kinds(["photo" "gallery"]))
+  "communities" -> _personal(viewer fn(me) = posts.rows |> where(:community_id :in groups.joined_ids(me)))
+  _ -> core.missing("fil")
+end
+
+# Les publications plus anciennes que `position`, dans l'ordre du fil.
+fn _older(query position)
+  from = match position
+    None -> query
+    Some(post) -> query |> where_any([
+      [:publish_at "<" post.publish_at]
+      [[:publish_at post.publish_at] [:id "<" post.id]]
+    ])
+  end
+  from |> order_by(:publish_at :desc) |> order_by(:id :desc) |> limit(_batch) |> db.all
+end
+
+fn _start(req) = match get(req.query "cursor")
+  None -> Ok(None)
+  Some(cursor) -> do
+    post = core.by_public_id(posts.rows cursor "curseur")?
+    Ok(Some(post))
+  end
+end
+
+## Une page de publications visibles par `viewer` :
+## `Ok({items: [{post author}] next: Some(curseur) ou None})`.
+## Le nombre de lignes lues est borné : une page courte avec un curseur `next`
+## veut dire que la suite se demande avec lui.
+fn read_page(viewer query req)
+  wanted = core.page_size(req)
+  position = _start(req)?
+  live = posts.live(query)
+  items = []
+  more = true
+  turns = 0
+  while more and len(items) < wanted and turns < _most_batches do
+    batch = _older(live position)
+    for post in batch do
+      if len(items) < wanted then
+        position = Some(post)
+        author = posts.author_of(post)?
+        if posts.can_see(viewer post author) then items = push(items {post: post author: author})
+      end
+    end
+    more = len(batch) == _batch
+    turns += 1
+  end
+  following = match position
+    Some(post) if more or len(items) == wanted -> Some(post.public_id)
+    _ -> None
+  end
+  Ok({items: items next: following})
+end
+
+## Un fil, par son nom.
+fn read_mode(mode viewer req) = read_page(viewer source(mode viewer)? req)
+
+## Les publications d'un profil que `viewer` peut voir.
+fn of_author(author viewer req) = read_page(viewer _by([author.id]) req)
+
+## Les publications d'une communauté. Une communauté fermée n'en montre aucune à un visiteur.
+fn of_community(group viewer req)
+  if not groups.can_read(viewer group) then return Ok({items: [] next: None})
+  read_page(viewer posts.rows |> where(:community_id group.id) req)
+end
+
+## Les publications qui portent un hashtag.
+fn of_tag(tag viewer req)
+  ids = posts.tags |> where(:tag lower(tag)) |> order_by(:id :desc) |> limit(1000) |> db.all |> map(fn(link) = link.post_id)
+  if is_empty(ids) then return Ok({items: [] next: None})
+  read_page(viewer posts.rows |> where(:id :in ids) req)
+end

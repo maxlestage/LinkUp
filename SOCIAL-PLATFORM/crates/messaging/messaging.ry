@@ -1,0 +1,150 @@
+# social-messaging : conversations privées et de groupe.
+# Une conversation chiffrée de bout en bout ne contient que des enveloppes : le
+# serveur garde `body` tel qu'il l'a reçu, ne le lit pas et ne le cherche pas.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+
+longest_body = 10000
+
+most_members = 100
+
+## `pair` rend unique la conversation privée de deux personnes ; il est vide pour un groupe.
+conversations = model("conversations" {
+  public_id: field(:uuid {required: true unique: true})
+  title: field(:text {default: "" max: 80})
+  pair: field(:text {unique: true max: 60})
+  encrypted: field(:bool {default: false})
+})
+
+members = model("conversation_members" {
+  conversation: belongs_to("conversations" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+} {unique: [[:conversation :profile]]})
+
+messages = model("messages" {
+  public_id: field(:uuid {required: true unique: true})
+  conversation: belongs_to("conversations" {on_delete: :cascade})
+  author: belongs_to("profiles" {on_delete: :cascade})
+  reply_to: belongs_to("messages" {on_delete: :set_null})
+  body: field(:text {required: true max: longest_body})
+  edited: field(:bool {default: false})
+  pinned: field(:bool {default: false})
+  expires_at: :datetime
+})
+
+fn _pair(a b) = "{min([a.id b.id])}:{max([a.id b.id])}"
+
+fn _is_member(conversation profile) = db.exists(members
+  |> where(:conversation_id conversation.id)
+  |> where(:profile_id profile.id))
+
+fn _others(conversation me) = members
+  |> where(:conversation_id conversation.id)
+  |> where(:profile_id "!=" me.id)
+  |> db.all
+  |> map(fn(link) = link.profile_id)
+
+## Une conversation de `me`. Celle des autres se présente comme absente.
+fn mine(me public_id)
+  conversation = core.by_public_id(conversations public_id "conversation")?
+  if _is_member(conversation me) then Ok(conversation) else core.missing("conversation")
+end
+
+fn _open(people title pair encrypted) = db.transaction(fn()
+  conversation = db.insert(conversations {title: title pair: pair encrypted: encrypted})?
+  db.insert_all(members people.map(fn(person) = {conversation_id: conversation.id profile_id: person.id}))?
+  Ok(conversation)
+end)
+
+## La conversation privée avec `other`, créée la première fois.
+fn direct(me other encrypted) = match conversations |> where(:pair _pair(me other)) |> db.first
+  Some(conversation) -> Ok(conversation)
+  None -> _open([me other] "" Some(_pair(me other)) encrypted)
+end
+
+## Une conversation de groupe. `others` ne contient que des profils joignables.
+fn gather(me others title encrypted)
+  people = unique_by([me ..others] fn(person) = person.id)
+  if len(people) < 2 then return core.invalid("members" "demande au moins une autre personne")
+  if len(people) > most_members then return core.invalid("members" "contient au plus {most_members} personnes")
+  _open(people title None encrypted)
+end
+
+# Un blocage ferme la conversation privée, dans les deux sens.
+fn _reachable(me conversation)
+  if conversation.pair == None then return Ok(true)
+  blocked = any(_others(conversation me) fn(id) = contains(relationships.hidden_ids(me) id))
+  if blocked then core.forbidden("cette conversation est fermée") else Ok(true)
+end
+
+fn _answered(conversation fields) = match core.optional(fields "reply_to")
+  None -> Ok(None)
+  Some(public_id) -> do
+    message = core.by_public_id(messages public_id "message")?
+    if message.conversation_id == conversation.id then Ok(Some(message.id)) else core.missing("message")
+  end
+end
+
+fn send(me conversation fields)
+  _reachable(me conversation)?
+  body = core.required_text(fields "body" longest_body)?
+  reply_id = _answered(conversation fields)?
+  expires_at = core.optional_instant(fields "expires_at")?
+  db.insert(messages {
+    conversation_id: conversation.id
+    author_id: me.id
+    reply_to_id: reply_id
+    body: body
+    expires_at: expires_at
+  })
+end
+
+## Les messages encore visibles : un message temporaire disparaît à son heure.
+fn visible(conversation) = messages
+  |> where(:conversation_id conversation.id)
+  |> where_any([[:expires_at :is_null] [:expires_at ">" core.from_now(0)]])
+
+## Un message de `me`, le seul qu'il puisse modifier ou supprimer.
+fn written(me conversation public_id)
+  message = core.by_public_id(messages public_id "message")?
+  if message.conversation_id != conversation.id then return core.missing("message")
+  if message.author_id == me.id then Ok(message) else core.forbidden("ce message n'est pas à vous")
+end
+
+fn rewrite(message body) = db.update(messages message.id {body: body edited: true})
+
+fn erase(message) = db.delete(messages message.id)
+
+fn of_profile(me)
+  ids = members |> where(:profile_id me.id) |> db.all |> map(fn(link) = link.conversation_id)
+  conversations |> where(:id :in ids)
+end
+
+## Les profils qui participent à une conversation.
+fn participants(conversation)
+  ids = members |> where(:conversation_id conversation.id) |> db.all |> map(fn(link) = link.profile_id)
+  profiles.rows |> where(:id :in ids) |> db.all
+end
+
+fn conversation_view(conversation) = {
+  id: conversation.public_id
+  title: core.or_empty(conversation.title)
+  direct: conversation.pair != None
+  encrypted: conversation.encrypted
+  people: participants(conversation).map(profiles.summary_view)
+}
+
+fn view(message) = {
+  id: message.public_id
+  body: message.body
+  edited: message.edited
+  pinned: message.pinned
+  created_at: message.created_at
+  expires_at: message.expires_at
+  author: match db.find(profiles.rows message.author_id)
+    Some(author) -> profiles.summary_view(author)
+    None -> None
+  end
+}

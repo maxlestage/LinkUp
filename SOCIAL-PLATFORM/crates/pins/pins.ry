@@ -1,0 +1,154 @@
+# social-pins : les tableaux d'inspiration et leurs épingles.
+# Une épingle renvoie à une publication, sans la copier : si la publication
+# disparaît ou devient privée, l'épingle ne montre plus rien.
+
+use ../core/core
+use ../profiles/profiles
+use ../posts/posts
+use ../media/media
+
+## Un tableau peut être rangé dans un autre (`parent`).
+boards = model("boards" {
+  public_id: field(:uuid {required: true unique: true})
+  owner: belongs_to("profiles" {on_delete: :cascade})
+  parent: belongs_to("boards" {on_delete: :cascade})
+  name: field(:text {required: true max: 80})
+  about: field(:text {default: "" max: 500})
+  category: field(:text {default: "" max: 40})
+  private: field(:bool {default: false})
+})
+
+## Les personnes invitées à remplir un tableau avec son propriétaire.
+members = model("board_members" {
+  board: belongs_to("boards" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+} {unique: [[:board :profile]]})
+
+rows = model("pins" {
+  public_id: field(:uuid {required: true unique: true})
+  board: belongs_to("boards" {on_delete: :cascade})
+  author: belongs_to("profiles" {on_delete: :cascade})
+  post: belongs_to("posts" {on_delete: :cascade})
+  link: field(:text {default: "" max: 2000})
+  note: field(:text {default: "" max: 500})
+} {unique: [[:board :post]]})
+
+# --- Qui voit, qui remplit ---
+
+fn can_fill(me board) = board.owner_id == me.id or db.exists(members
+  |> where(:board_id board.id)
+  |> where(:profile_id me.id))
+
+fn can_read(viewer board) = match viewer
+  Some(me) -> not board.private or can_fill(me board)
+  None -> not board.private
+end
+
+## Un tableau que `viewer` peut voir. Un tableau privé se présente comme absent.
+fn seen(viewer public_id)
+  board = core.by_public_id(boards public_id "tableau")?
+  if can_read(viewer board) then Ok(board) else core.missing("tableau")
+end
+
+## Un tableau de `me`, pour le partager ou le supprimer.
+fn owned(me public_id)
+  board = seen(Some(me) public_id)?
+  if board.owner_id == me.id then Ok(board) else core.forbidden("ce tableau n'est pas à vous")
+end
+
+fn _fillable(me public_id)
+  board = seen(Some(me) public_id)?
+  if can_fill(me board) then Ok(board) else core.forbidden("vous ne participez pas à ce tableau")
+end
+
+# --- Agir ---
+
+fn _parent_id(me fields) = match core.optional(fields "parent")
+  None -> Ok(None)
+  Some(public_id) -> do
+    parent = owned(me public_id)?
+    Ok(Some(parent.id))
+  end
+end
+
+fn create(me fields)
+  name = core.required_text(fields "name" 80)?
+  parent_id = _parent_id(me fields)?
+  db.insert(boards {
+    owner_id: me.id
+    parent_id: parent_id
+    name: name
+    about: unwrap_or(core.optional(fields "about") "")
+    category: unwrap_or(core.optional(fields "category") "")
+    private: unwrap_or(core.optional(fields "private") false)
+  })
+end
+
+fn delete_board(board) = core.deleted(db.delete(boards board.id))
+
+fn share_with(board other) = match members |> where(:board_id board.id) |> where(:profile_id other.id) |> db.first
+  Some(link) -> Ok(link)
+  None -> db.insert(members {board_id: board.id profile_id: other.id})
+end
+
+fn of_profile(me)
+  shared = members |> where(:profile_id me.id) |> db.all |> map(fn(link) = link.board_id)
+  boards |> where_any([[:owner_id me.id] [:id :in shared]])
+end
+
+## Épingle une publication visible (`post`) ou une adresse web (`link`).
+fn pin(me public_id fields)
+  board = _fillable(me public_id)?
+  note = unwrap_or(core.optional(fields "note") "")
+  match core.optional(fields "post")
+    Some(id) -> do
+      post = posts.seen(Some(me) id)?.post
+      db.insert(rows {board_id: board.id author_id: me.id post_id: post.id note: note})
+    end
+    None -> do
+      link = core.required_text(fields "link" 2000)?
+      if not matches(link "https?://.+") then return core.invalid("link" "doit être une adresse web")
+      db.insert(rows {board_id: board.id author_id: me.id link: link note: note})
+    end
+  end
+end
+
+fn unpin(me public_id pin_id)
+  board = _fillable(me public_id)?
+  found = core.by_public_id(rows pin_id "épingle")?
+  if found.board_id == board.id then core.deleted(db.delete(rows found.id)) else core.missing("épingle")
+end
+
+fn of_board(board) = rows |> where(:board_id board.id)
+
+# --- Montrer ---
+
+fn board_view(board) = {
+  id: board.public_id
+  name: board.name
+  about: core.or_empty(board.about)
+  category: core.or_empty(board.category)
+  private: board.private
+  pins: db.count(of_board(board))
+}
+
+fn _pin_view(row post) = {id: row.public_id note: core.or_empty(row.note) link: core.or_empty(row.link) post: post}
+
+fn _post_view(post author) = {..posts.view(post author) media: media.of_post(post).map(media.view)}
+
+# L'épingle telle que `viewer` peut la voir : `Some(vue)`, ou `None`.
+fn _shown(viewer row)
+  if row.post_id == None then return Some(_pin_view(row None))
+  match db.find(posts.rows row.post_id)
+    Some(post) -> match posts.author_of(post)
+      Ok(author) -> if posts.can_see(viewer post author) then Some(_pin_view(row _post_view(post author))) else None
+      Err(_) -> None
+    end
+    None -> None
+  end
+end
+
+fn shown(viewer found) = found
+  |> map(fn(row) = _shown(viewer row))
+  |> filter(is_some)
+  |> map(unwrap)

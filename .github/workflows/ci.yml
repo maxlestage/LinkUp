@@ -1,0 +1,62 @@
+# Vérifie et teste SOCIAL-PLATFORM à chaque envoi, sur les systèmes où Facile
+# a un programme prêt à l'emploi. Les versions sont fixées : la même révision
+# est toujours vérifiée avec les mêmes outils.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RYTHME_VERSION: v4.0.2
+  FACILE_VERSION: v0.8.1
+  RYTHME_LANG: fr
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest (arm64) n'obtient parfois aucune machine et le job est annulé :
+        # Rythme et Facile sont publiés depuis macos-15-intel pour la même raison.
+        os: [ubuntu-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer Rythme
+        run: |
+          curl -fsSL --retry 3 -o install.sh https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/install.sh
+          sh install.sh --version "$RYTHME_VERSION"
+          rm install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Installer Facile
+        run: |
+          rythme install facile --version "$FACILE_VERSION"
+          facile version
+      - name: Vérifier l'application
+        run: facile check SOCIAL-PLATFORM
+      - name: Tests en mémoire
+        run: facile test SOCIAL-PLATFORM
+      - name: Tests sur SQLite
+        run: facile test SOCIAL-PLATFORM --sqlite
+
+  resilience:
+    name: Restauration et charge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer Rythme et Facile
+        run: |
+          curl -fsSL --retry 3 -o install.sh https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/install.sh
+          sh install.sh --version "$RYTHME_VERSION"
+          rm install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/rythme" install facile --version "$FACILE_VERSION"
+      - name: Migrer une base vide, puis la migrer encore
+        run: sh SOCIAL-PLATFORM/tests/resilience/migrations.sh
+      - name: Sauvegarder, tout effacer, restaurer, puis mesurer la charge
+        run: sh SOCIAL-PLATFORM/tests/resilience/restore_drill.sh

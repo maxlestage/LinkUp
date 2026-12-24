@@ -1,0 +1,60 @@
+# social-api, quatrième partie : les paiements. Ces routes n'existent que lorsqu'un
+# prestataire est configuré : sans lui, un paiement resterait en attente pour toujours.
+
+use ../core/core
+use ../profiles/profiles
+use ../relationships/relationships
+use ../payments/payments
+
+fn _checkout_url(provider payment)
+  query = format_query({payment: payment.public_id amount: payment.amount currency: payment.currency})
+  provider.checkout_url + "?" + query
+end
+
+fn _start(provider req)
+  me = profiles.mine(req)?
+  other = relationships.target(me req.params.handle)?
+  payment = payments.start(me other core.read_object(req)?)?
+  json({..payments.view(payment) checkout_url: _checkout_url(provider payment)} 201)
+end
+
+fn list_payments(req)
+  me = profiles.mine(req)?
+  found = core.page_after(payments.of_profile(me) payments.rows req)?
+  Ok({items: found.rows.map(payments.view) next: found.next})
+end
+
+fn show_payment(req)
+  me = profiles.mine(req)?
+  Ok(payments.view(payments.mine(me req.params.id)?))
+end
+
+# Si le prestataire ne reçoit pas la demande, elle est annulée ici aussi.
+fn _refund(provider req)
+  me = profiles.mine(req)?
+  payment = payments.mine(me req.params.id)?
+  send = provider.send_refund
+  asked = db.transaction(fn()
+    changed = payments.ask_refund(me payment)?
+    match send(changed)
+      Ok(_) -> Ok(changed)
+      Err(_) -> Err({status: 502 error: "le prestataire de paiement ne répond pas"})
+    end
+  end)?
+  Ok(payments.view(asked))
+end
+
+# Un message du prestataire, dont `mw.signature` a déjà vérifié la signature.
+fn receive_event(req)
+  payments.apply(core.read_object(req)?)?
+  no_content()
+end
+
+# --- Les routes ---
+
+fn routes(application provider) = application
+  |> on_get("/api/v1/payments" list_payments)
+  |> on_get("/api/v1/payments/:id" show_payment)
+  |> on_post("/api/v1/payments/to/:handle" fn(req) = _start(provider req) [mw.idempotency()])
+  |> on_post("/api/v1/payments/:id/refund" fn(req) = _refund(provider req))
+  |> on_post("/api/v1/payments/events" receive_event [mw.signature(provider.secret {header: "x-signature" timestamp: "x-timestamp"})])

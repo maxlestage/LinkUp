@@ -1,0 +1,52 @@
+# L'adresse e-mail du compte, depuis le site : son état, l'envoi du lien et sa confirmation.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/navigation/navigation
+use ../../crates/api/access
+use ../../crates/core/core
+use ../../crates/identity/identity
+
+fn _next_step(mailer t state)
+  if state == "verified" then return ()
+  match mailer
+    Some(_) -> components.post_button("/settings/email" t.send_link)
+    None -> p({class: "muted"} t.no_mailer)
+  end
+end
+
+fn _address(mailer req context)
+  user = core.current_user(req)?
+  t = context.t
+  state = identity.email_state(user)
+  Ok(navigation.layout(context t.email_address [
+    p(strong(user.email))
+    p(unwrap_or(get(t.email_states state) state))
+    _next_step(mailer t state)
+  ] 200))
+end
+
+fn _show(mailer req) = kit.shown(req fn(asked context) = _address(mailer asked context))
+
+fn _ask(mailer req) = kit.finish(req access.ask_link(mailer req) "/settings/email")
+
+# Ouvrir le lien ne confirme rien : certaines messageries ouvrent les liens toutes seules.
+fn _confirmation(req context)
+  check = identity.pending_check(req.params.token)?
+  Ok(navigation.layout(context context.t.confirm_email [
+    p(strong(check.email))
+    components.post_button("/verify-email/{check.token}" context.t.confirm_email)
+  ] 200))
+end
+
+fn show_confirmation(req) = kit.shown(req _confirmation)
+
+fn confirm_address(req) = kit.finish(req identity.confirm_email(req.params.token) "/settings/email")
+
+# --- Les routes ---
+
+fn routes(application mailer) = application
+  |> on_get("/settings/email" fn(req) = _show(mailer req))
+  |> on_post("/settings/email" fn(req) = _ask(mailer req))
+  |> on_get("/verify-email/:token" show_confirmation)
+  |> on_post("/verify-email/:token" confirm_address)

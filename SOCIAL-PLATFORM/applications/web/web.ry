@@ -1,0 +1,415 @@
+# L'application web : des pages calculées par le serveur et de vrais formulaires, qui
+# marchent au clavier et sans JavaScript. Elle montre ce que l'API répond : une page
+# ne décide jamais de ce qu'une personne a le droit de voir.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/i18n/i18n
+use ../../interfaces/navigation/navigation
+use ../../crates/api/api
+use ../../crates/api/community
+use ../../crates/core/core
+use ../../crates/groups/groups
+use ../../crates/media/media
+use ../../crates/moderation/moderation
+use ../../crates/notifications/notifications
+use ../../crates/pins/pins
+use ../../crates/posts/posts
+use ../../crates/privacy/privacy
+use ../../crates/profiles/profiles
+
+## Les chemins dont le navigateur ne garde aucune copie hors ligne : ils dépendent
+## de la personne connectée.
+personal_paths = ["/api" "/feed" "/tags" "/posts" "/profiles" "/new" "/search" "/notifications" "/settings" "/messages" "/groups" "/boards" "/moderation" "/decisions" "/verify-email" "/account"]
+
+# --- Outils ---
+
+fn _post_path(req) = "/posts/{req.params.id}"
+
+fn _profile_path(req) = "/profiles/{req.params.handle}"
+
+# --- L'entrée du site ---
+
+## La même page pour tous : c'est la seule que le navigateur garde hors ligne.
+fn landing(req)
+  t = i18n.texts_in(i18n.asked(req))
+  page({title: t.landing_title description: t.landing_text lang: t.code theme: true css: ["/static/site.css"]} [
+    main({class: "hero"} [
+      h1(t.landing_title)
+      p(t.landing_text)
+      div({class: "row"} [
+        a({class: "button" href: "/register"} t.register)
+        a({class: "button ghost" href: "/login"} t.log_in)
+        a({class: "button ghost" href: "/feed/chronological"} t.open_feed)
+      ])
+    ])
+  ])
+end
+
+# --- Les fils ---
+
+fn _feed(req context)
+  found = api.read_feed(req)?
+  title = unwrap_or(get(context.t.modes req.params.mode) context.t.home)
+  Ok(navigation.layout(context title [navigation.tabs(context) kit.post_list(context found {})] 200))
+end
+
+fn show_feed(req) = kit.shown(req _feed)
+
+fn _tag(req context)
+  found = api.read_tag(req)?
+  Ok(navigation.layout(context "#" + req.params.tag kit.post_list(context found {}) 200))
+end
+
+fn show_tag(req) = kit.shown(req _tag)
+
+# --- Publier ---
+
+# Les communautés où la personne peut publier ; rien quand il n'y en a aucune.
+fn _community_choice(t me wanted)
+  mine = groups.of_profile(me) |> db.all |> filter(fn(group) = groups.allows(group me "post"))
+  if is_empty(mine) then return ()
+  pairs = [["" t.no_community] ..mine.map(fn(group) = [group.public_id group.name])]
+  components.choice(t.community "community" pairs wanted)
+end
+
+fn _composer(req context)
+  me = profiles.mine(req)?
+  t = context.t
+  Ok(navigation.layout(context t.create form({class: "stack" method: "post" action: "/new" enctype: "multipart/form-data"} [
+    components.text_input(t.title {name: "title" maxlength: 200})
+    components.text_area(t.body {name: "body" rows: 6 maxlength: posts.longest_body} "")
+    components.text_input(t.link {name: "link" type: "url" maxlength: 2000})
+    components.text_input(t.files {name: "file" type: "file" multiple: true accept: "image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,audio/mpeg,audio/ogg"})
+    components.text_input(t.alt {name: "alt" maxlength: 1000})
+    components.tick(t.long_video "long_video" false)
+    components.choice(t.audience "audience" entries(t.audiences) "public")
+    _community_choice(t me kit.written(req.query "community"))
+    components.tick(t.allow_comments "comments_allowed" true)
+    components.tick(t.allow_sharing "sharing_allowed" true)
+    button(t.publish)
+  ]) 200))
+end
+
+fn show_composer(req) = kit.shown(req _composer)
+
+fn _published(req)
+  me = profiles.mine(req)?
+  received = req.multipart({max_file: media.largest_file max_files: media.most_per_post})?
+  given = received.fields
+  # Un navigateur envoie un fichier vide quand la personne n'en choisit aucun.
+  files = received.files |> filter(fn(file) = file.size > 0)
+  stored = media.store_all(me files kit.written(given "alt"))?
+  fields = {
+    kind: media.kind_of(stored kit.ticked(given "long_video"))
+    title: kit.written(given "title")
+    body: kit.written(given "body")
+    link: kit.written(given "link")
+    audience: unwrap_or(get(given "audience") "public")
+    community: kit.chosen(given "community")
+    comments_allowed: kit.ticked(given "comments_allowed")
+    sharing_allowed: kit.ticked(given "sharing_allowed")
+  }
+  made = media.publish(me fields stored.map(fn(row) = row.public_id) None)
+  if is_err(made) then media.discard(stored)
+  post = made?
+  notifications.tell_mentioned(me post)?
+  Ok(post)
+end
+
+fn publish(req) = match _published(req)
+  Ok(post) -> redirect("/posts/{post.public_id}")
+  Err(refusal) -> kit.refused(kit.of_request(req) refusal)
+end
+
+# --- Une publication ---
+
+fn _reaction_form(context post) = form({class: "row" method: "post" action: "/posts/{post.id}/reaction"}
+  entries(context.t.reactions).map(fn(pair) = button({class: "ghost" name: "kind" value: pair[0]} pair[1])))
+
+fn _comment_form(context post) = form({class: "stack" method: "post" action: "/posts/{post.id}/comments"} [
+  components.text_area(context.t.comment {name: "body" rows: 3 required: true maxlength: 2000} "")
+  button(context.t.send)
+])
+
+fn _report_form(context post) = h("details" {} [
+  h("summary" {} context.t.report)
+  form({class: "stack" method: "post" action: "/posts/{post.id}/report"} [
+    components.choice(context.t.reason "reason" entries(context.t.reasons) "spam")
+    components.text_area(context.t.details {name: "details" rows: 3 maxlength: 2000} "")
+    button(context.t.report)
+  ])
+])
+
+fn _pin_form(context me post)
+  t = context.t
+  mine = pins.of_profile(me) |> order_by(:name) |> db.all
+  if is_empty(mine) then return p(a({href: "/boards"} t.new_board))
+  components.foldable(t.pin form({class: "stack" method: "post" action: "/posts/{post.id}/pin"} [
+    components.choice(t.board "board" mine.map(fn(board) = [board.public_id board.name]) "")
+    components.text_input(t.note {name: "note" maxlength: 500})
+    button(t.add)
+  ]))
+end
+
+fn _pinned(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  pins.pin(me kit.written(given "board") {post: req.params.id note: kit.written(given "note")})
+end
+
+fn pin_post(req) = kit.finish(req _pinned(req) _post_path(req))
+
+fn _post_actions(context post) = match context.viewer
+  None -> p(a({href: "/login?next={context.here}"} context.t.log_in))
+  Some(me) -> div({class: "stack"} [
+    _reaction_form(context post)
+    div({class: "row"} [
+      (if post.sharing_allowed then components.post_button("/posts/{post.id}/share" context.t.share) else ())
+      components.post_button("/posts/{post.id}/save" context.t.save)
+      (if post.author.id == me.public_id then components.post_button("/posts/{post.id}/delete" context.t.delete) else ())
+    ])
+    (if post.comments_allowed then _comment_form(context post) else ())
+    _pin_form(context me post)
+    (if post.author.id == me.public_id then () else _report_form(context post))
+  ])
+end
+
+fn _post(req context)
+  post = api.show_post(req)?
+  discussion = api.list_comments(req)?
+  Ok(navigation.layout(context context.t.post [
+    components.post_card(context.t post)
+    _post_actions(context post)
+    h2(context.t.comments)
+    ul({class: "plain"} discussion.items.map(fn(comment) = components.comment_item(context.t comment)))
+    components.older(context.t discussion.next {})
+  ] 200))
+end
+
+fn show_post(req) = kit.shown(req _post)
+
+fn _reacted(req)
+  me = profiles.mine(req)?
+  api.react_to(me req.params.id unwrap_or(get(req.form() "kind") "like"))
+end
+
+fn react_to_post(req) = kit.finish(req _reacted(req) _post_path(req))
+
+fn _commented(req)
+  me = profiles.mine(req)?
+  api.comment_on(me req.params.id {body: kit.written(req.form() "body")})
+end
+
+fn comment_post(req) = kit.finish(req _commented(req) _post_path(req))
+
+fn _reported(req)
+  me = profiles.mine(req)?
+  item = posts.seen(Some(me) req.params.id)?
+  given = req.form()
+  moderation.report(me item.author Some(item.post) {reason: kit.written(given "reason") details: kit.written(given "details")})
+end
+
+fn report_post(req) = kit.finish(req _reported(req) _post_path(req))
+
+fn share_post(req) = kit.finish(req api.share_post(req) _post_path(req))
+
+fn keep_post(req) = kit.finish(req api.save_post(req) _post_path(req))
+
+fn delete_post(req) = kit.finish(req api.delete_post(req) "/feed/chronological")
+
+# --- Un profil ---
+
+fn _relation_buttons(context shown relation)
+  t = context.t
+  path = "/profiles/{shown.handle}"
+  div({class: "row"} [
+    (if relation.following then components.post_button("{path}/unfollow" t.unfollow) else components.post_button("{path}/follow" t.follow))
+    (if relation.friends then components.post_button("{path}/unfriend" t.unfriend) else components.post_button("{path}/friend" t.befriend))
+    components.post_button("{path}/block" t.block)
+  ])
+end
+
+fn _profile_actions(context shown) = match context.viewer
+  None -> ()
+  Some(me) -> if me.public_id == shown.id
+    then p(a({class: "button ghost" href: "/settings"} context.t.settings))
+    else _relation_buttons(context shown unwrap(get(shown "relation")))
+end
+
+fn _profile(req context)
+  shown = api.show_profile(req)?
+  found = api.profile_posts(req)?
+  bio = unwrap_or(get(shown "bio") "")
+  Ok(navigation.layout(context shown.display_name [
+    p({class: "muted"} "@{shown.handle}")
+    (if bio == "" then () else p({class: "written"} bio))
+    (if shown.private then p(context.t.private_profile) else ())
+    _profile_actions(context shown)
+    h2(context.t.posts)
+    kit.post_list(context found {})
+  ] 200))
+end
+
+fn show_profile(req) = kit.shown(req _profile)
+
+fn follow_profile(req) = kit.finish(req api.follow(req) _profile_path(req))
+
+fn unfollow_profile(req) = kit.finish(req api.unfollow(req) _profile_path(req))
+
+fn accept_profile(req) = kit.finish(req api.accept_follower(req) "/notifications")
+
+fn befriend_profile(req) = kit.finish(req api.befriend(req) _profile_path(req))
+
+fn unfriend_profile(req) = kit.finish(req api.unfriend(req) _profile_path(req))
+
+# Le profil bloqué ne se montre plus : la page d'après est le fil.
+fn block_profile(req) = kit.finish(req api.block(req) "/feed/chronological")
+
+# --- Découvrir et rechercher ---
+
+fn _search_form(context words) = form({class: "stack" method: "get" action: "/search"} [
+  components.text_input(context.t.search {name: "q" type: "search" value: words required: true minlength: 2 maxlength: 100})
+  button(context.t.search)
+])
+
+fn _results(req context)
+  words = trim(kit.written(req.query "q"))
+  if words == "" then return Ok(navigation.layout(context context.t.discover [_search_form(context "") navigation.tabs(context)] 200))
+  # Le curseur est celui des publications : les personnes ne sont montrées qu'une fois.
+  people = if is_some(get(req.query "cursor")) then [] else community.search_profiles(req)?.items
+  found = community.search_posts(req)?
+  Ok(navigation.layout(context context.t.discover [
+    _search_form(context words)
+    (if is_empty(people) then () else section([
+      h2(context.t.people)
+      ul({class: "plain"} people.map(fn(person) = li(components.person_link(person))))
+    ]))
+    h2(context.t.posts)
+    kit.post_list(context found {q: words})
+  ] 200))
+end
+
+fn show_results(req) = kit.shown(req _results)
+
+# --- Les notifications ---
+
+fn _notice(context notice)
+  t = context.t
+  caption = unwrap_or(get(t.notices notice.kind) notice.kind)
+  li({class: (if notice.seen then "notice" else "notice unseen")} [
+    match notice.actor
+      None -> strong(t.someone)
+      actor -> components.person_link(actor)
+    end
+    span(" " + caption)
+    _answer_button(t notice)
+  ])
+end
+
+# Une demande d'abonnement ou d'amitié s'accepte depuis la notification.
+fn _answer_button(t notice) = match [notice.kind notice.actor]
+  [_ None] -> ()
+  ["follow_request" actor] -> components.post_button("/profiles/{actor.handle}/accept" t.accept)
+  ["friend_request" actor] -> components.post_button("/profiles/{actor.handle}/friend" t.befriend)
+  _ -> ()
+end
+
+fn _notifications(req context)
+  found = api.list_notifications(req)?
+  Ok(navigation.layout(context context.t.notifications [
+    components.post_button("/notifications/seen" context.t.mark_seen)
+    (if is_empty(found.items) then p({class: "muted"} context.t.empty) else ())
+    ul({class: "plain"} found.items.map(fn(notice) = _notice(context notice)))
+    components.older(context.t found.next {})
+  ] 200))
+end
+
+fn show_notifications(req) = kit.shown(req _notifications)
+
+fn see_notifications(req) = kit.finish(req api.read_notifications(req) "/notifications")
+
+# --- Les réglages ---
+
+fn _settings(req context)
+  me = profiles.mine(req)?
+  t = context.t
+  Ok(navigation.layout(context t.settings [
+    form({class: "stack" method: "post" action: "/settings"} [
+      components.text_input(t.display_name {name: "display_name" value: me.display_name required: true maxlength: 60})
+      components.text_input(t.handle {name: "handle" value: me.handle required: true minlength: 3 maxlength: 30})
+      components.text_area(t.bio {name: "bio" rows: 4 maxlength: 500} core.or_empty(me.bio))
+      components.text_input(t.location {name: "location" value: core.or_empty(me.location) maxlength: 80})
+      components.choice(t.language "language" i18n.languages me.language)
+      components.tick(t.private "private" me.private)
+      components.tick(t.searchable "searchable" me.searchable)
+      button(t.save_changes)
+    ])
+    p(a({href: "/account"} t.security))
+    p(a({href: "/settings/email"} t.email_address))
+    p(a({href: "/decisions"} t.decisions))
+    p(a({href: "/api/v1/accounts/me/export" download: "export.json"} t.export))
+    h2(t.delete_account)
+    form({class: "stack" method: "post" action: "/settings/delete"} [
+      p(t.delete_help)
+      components.text_input(t.handle {name: "confirm" required: true autocomplete: "off"})
+      button(t.delete_account)
+    ])
+  ] 200))
+end
+
+fn show_settings(req) = kit.shown(req _settings)
+
+fn _changed(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  profiles.edit(me {
+    display_name: kit.written(given "display_name")
+    handle: kit.written(given "handle")
+    bio: kit.written(given "bio")
+    location: kit.written(given "location")
+    language: kit.written(given "language")
+    private: kit.ticked(given "private")
+    searchable: kit.ticked(given "searchable")
+  })
+end
+
+fn change_settings(req) = kit.finish(req _changed(req) "/settings")
+
+fn _account_deleted(req)
+  user = core.current_user(req)?
+  me = profiles.of_user(user)?
+  privacy.delete_account(user me {confirm: kit.written(req.form() "confirm")})
+end
+
+fn delete_account(req) = kit.finish(req _account_deleted(req) "/")
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_get("/" landing)
+  |> on_get("/feed/:mode" show_feed)
+  |> on_get("/tags/:tag" show_tag)
+  |> on_get("/new" show_composer)
+  |> on_post("/new" publish)
+  |> on_get("/posts/:id" show_post)
+  |> on_post("/posts/:id/reaction" react_to_post)
+  |> on_post("/posts/:id/comments" comment_post)
+  |> on_post("/posts/:id/report" report_post)
+  |> on_post("/posts/:id/share" share_post)
+  |> on_post("/posts/:id/save" keep_post)
+  |> on_post("/posts/:id/pin" pin_post)
+  |> on_post("/posts/:id/delete" delete_post)
+  |> on_get("/profiles/:handle" show_profile)
+  |> on_post("/profiles/:handle/follow" follow_profile)
+  |> on_post("/profiles/:handle/unfollow" unfollow_profile)
+  |> on_post("/profiles/:handle/accept" accept_profile)
+  |> on_post("/profiles/:handle/friend" befriend_profile)
+  |> on_post("/profiles/:handle/unfriend" unfriend_profile)
+  |> on_post("/profiles/:handle/block" block_profile)
+  |> on_get("/search" show_results)
+  |> on_get("/notifications" show_notifications)
+  |> on_post("/notifications/seen" see_notifications)
+  |> on_get("/settings" show_settings)
+  |> on_post("/settings" change_settings)
+  |> on_post("/settings/delete" delete_account)

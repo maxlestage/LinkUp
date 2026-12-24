@@ -1,0 +1,159 @@
+# social-profiles : le profil public de chaque compte.
+# Le compte (adresse, mot de passe, deux facteurs) appartient à Facile
+# (`auth.users`) ; le profil est ce que les autres voient, et rien d'autre.
+
+use ../core/core
+
+kinds = ["personal" "creator" "professional" "business"]
+
+## Les champs que le propriétaire d'un profil peut changer.
+editable = ["handle" "display_name" "bio" "location" "links" "interests" "kind" "private" "searchable" "language"]
+
+## Ceux qu'il peut laisser vides.
+clearable = ["bio" "location"]
+
+## Les profils. `user_id` est unique : un compte a un seul profil personnel.
+rows = model("profiles" {
+  public_id: field(:uuid {required: true unique: true})
+  user_id: field(:int {required: true unique: true})
+  handle: field(:text {required: true unique: true min: 3 max: 30})
+  display_name: field(:text {required: true max: 60})
+  bio: field(:text {default: "" max: 500})
+  location: field(:text {default: "" max: 80})
+  links: field(:json {default: []})
+  interests: field(:json {default: []})
+  kind: field(:text {default: "personal" one_of: kinds})
+  private: field(:bool {default: false})
+  searchable: field(:bool {default: true})
+  verified: field(:bool {default: false})
+  language: field(:text {default: "fr" max: 10})
+})
+
+# --- Trouver un profil ---
+
+## Le profil d'un compte, créé la première fois qu'il est demandé.
+fn of_user(user) = match rows |> where(:user_id user.id) |> db.first
+  Some(profile) -> Ok(profile)
+  None -> db.insert(rows {user_id: user.id handle: _first_handle() display_name: _first_name(user)})
+end
+
+## Le profil de l'utilisateur connecté, ou l'erreur 401.
+fn mine(req) = of_user(core.current_user(req)?)
+
+## Le profil du visiteur : `Some(profil)`, ou `None` sans connexion.
+fn viewer(req) = match req.user()
+  Some(user) -> match of_user(user)
+    Ok(profile) -> Some(profile)
+    Err(_) -> None
+  end
+  None -> None
+end
+
+## Le profil qui porte cet identifiant (`ada_l`) : `Ok(profil)` ou une erreur 404.
+fn by_handle(handle) = match rows |> where(:handle lower(handle)) |> db.first
+  Some(profile) -> Ok(profile)
+  None -> core.missing("profil")
+end
+
+# Un identifiant de départ, sans rien dévoiler de l'adresse e-mail.
+fn _first_handle() = "membre_" + take(replace(uuid() "-" "") 12)
+
+fn _first_name(user)
+  name = trim(core.or_empty(user.name))
+  if name == "" then "Membre" else take(name 60)
+end
+
+# --- Montrer un profil ---
+
+## Le résumé montré à côté d'une publication ou dans une liste.
+fn summary_view(profile) = {
+  id: profile.public_id
+  handle: profile.handle
+  display_name: profile.display_name
+  kind: profile.kind
+  verified: profile.verified
+}
+
+## Le profil tel que tout le monde peut le voir. Un profil privé ne montre que son résumé.
+fn public_view(profile) = if profile.private
+  then {..summary_view(profile) private: true}
+  else {
+    ..summary_view(profile)
+    private: false
+    bio: core.or_empty(profile.bio)
+    location: core.or_empty(profile.location)
+    links: profile.links
+    interests: profile.interests
+  }
+
+## Le profil tel que son propriétaire le voit, avec ses réglages.
+fn own_view(profile) = {
+  ..public_view({..profile private: false})
+  private: profile.private
+  searchable: profile.searchable
+  language: profile.language
+}
+
+# --- Modifier son profil ---
+
+## Les changements demandés, vérifiés champ par champ : `Ok(changements)` ou une erreur 422.
+fn cleaned(fields)
+  for name in keys(fields) do
+    if not contains(editable name) then return core.invalid(name "ne peut pas être modifié")
+    # Un réglage sans valeur ferait échouer les pages de tous ceux qui voient ce profil.
+    if core.optional(fields name) == None and not contains(clearable name) then return core.invalid(name "est obligatoire")
+  end
+  pairs = all_ok(entries(fields).map(fn(pair) = _checked(pair[0] pair[1])))?
+  Ok(from_entries(pairs))
+end
+
+fn _checked(name value) = match name
+  "handle" -> _checked_handle(value)
+  "links" -> _checked_list(name value 5 200 fn(link) = starts_with(link "https://") or starts_with(link "http://"))
+  "interests" -> _checked_list(name value 20 40 fn(interest) = trim(interest) != "")
+  _ -> Ok([name value])
+end
+
+fn _checked_handle(value)
+  if type_of(value) != "Text" then return core.invalid("handle" "doit être un texte")
+  handle = lower(trim(value))
+  if len(handle) < 3 or len(handle) > 30 then return core.invalid("handle" "doit avoir de 3 à 30 caractères")
+  if not matches(handle "[a-z0-9_]+") then return core.invalid("handle" "ne prend que des lettres sans accent, des chiffres et _")
+  Ok(["handle" handle])
+end
+
+fn _checked_list(name value most longest accepted)
+  if type_of(value) != "List" then return core.invalid(name "doit être une liste")
+  if len(value) > most then return core.invalid(name "contient au plus {most} éléments")
+  fine = all(value fn(item) = type_of(item) == "Text" and len(item) <= longest and accepted(item))
+  if fine then Ok([name value]) else core.invalid(name "contient un élément refusé")
+end
+
+## Applique des changements au profil : `Ok(profil)`, 409 pour un identifiant déjà pris, 422 sinon.
+fn edit(profile fields) = db.update(rows profile.id cleaned(fields)?)
+
+test "un identifiant de profil est nettoyé et vérifié"
+  assert_eq(cleaned({handle: " Ada_L "}) Ok({handle: "ada_l"}))
+  assert(is_err(cleaned({handle: "ab"})) "trop court")
+  assert(is_err(cleaned({handle: "ada lovelace"})) "une espace")
+  assert(is_err(cleaned({handle: 12})) "pas un texte")
+end
+
+test "les champs réservés ne se modifient pas"
+  assert(is_err(cleaned({verified: true})) "la vérification est une décision de la modération")
+  assert(is_err(cleaned({user_id: 1})) "le compte d'un profil ne change pas")
+end
+
+test "un réglage du profil a toujours une valeur"
+  for name in ["handle" "display_name" "links" "interests" "kind" "private" "searchable" "language"] do
+    assert(is_err(cleaned(from_entries([[name None]]))) "{name} ne peut pas être null")
+    assert(is_err(cleaned(from_entries([[name ""]]))) "{name} ne peut pas être vide")
+  end
+  assert(is_ok(cleaned({bio: "" location: ""})) "la biographie et le lieu sont facultatifs")
+end
+
+test "les liens d'un profil sont des adresses web"
+  assert(is_ok(cleaned({links: ["https://example.com"]})) "une adresse web")
+  assert(is_err(cleaned({links: ["javascript:alert(1)"]})) "un script")
+  assert(is_err(cleaned({links: "https://example.com"})) "pas une liste")
+end

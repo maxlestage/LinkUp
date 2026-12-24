@@ -1,0 +1,116 @@
+# social-identity : l'adresse e-mail d'un compte, vérifiée, et les messages qui
+# permettent de le récupérer. Les mots de passe, la connexion et les codes à deux
+# facteurs appartiennent à FACILE (`auth.accounts`).
+
+use ../core/core
+use ../profiles/profiles
+
+## Un lien de vérification est valable un jour, en secondes.
+link_lifetime = 86400
+
+## La vérification en cours ou faite, une ligne par compte. FACILE tire `token` au hasard.
+checks = model("email_checks" {
+  user_id: field(:int {required: true unique: true})
+  email: field(:text {required: true max: 320})
+  token: field(:uuid {required: true unique: true})
+  expires_at: field(:datetime {required: true})
+  verified: field(:bool {default: false})
+})
+
+_texts = {
+  fr: {
+    verify_subject: "Vérifiez votre adresse e-mail"
+    verify: "Ouvrez ce lien pour confirmer votre adresse. Il est valable un jour."
+    reset_subject: "Votre nouveau mot de passe"
+    reset: "Ouvrez ce lien pour choisir un nouveau mot de passe. Il est valable une heure. Si vous n'avez rien demandé, ignorez ce message."
+  }
+  en: {
+    verify_subject: "Verify your email address"
+    verify: "Open this link to confirm your address. It is valid for one day."
+    reset_subject: "Your new password"
+    reset: "Open this link to choose a new password. It is valid for one hour. If you did not ask for it, ignore this message."
+  }
+}
+
+# Les textes dans la langue du profil, en français si elle n'est pas traduite.
+fn _words(user) = match profiles.of_user(user)
+  Ok(me) -> unwrap_or(get(_texts me.language) _texts.fr)
+  Err(_) -> _texts.fr
+end
+
+fn _check_of(user) = checks |> where(:user_id user.id) |> db.first
+
+# --- L'état d'une adresse ---
+
+## `"verified"`, `"sent"` ou `"unverified"`. Une vérification ne vaut que pour l'adresse
+## qui a reçu le lien : en changer demande une nouvelle vérification.
+fn email_state(user) = match _check_of(user)
+  Some(check) -> if check.email != user.email then "unverified" else _state_of(check)
+  None -> "unverified"
+end
+
+fn _state_of(check)
+  if check.verified then return "verified"
+  if check.expires_at > core.from_now(0) then "sent" else "unverified"
+end
+
+fn is_verified(user) = email_state(user) == "verified"
+
+## Efface la vérification d'un compte : `Ok(true)`, même s'il n'y en avait pas.
+fn forget_check(user) = match _check_of(user)
+  Some(check) -> core.deleted(db.delete(checks check.id))
+  None -> Ok(true)
+end
+
+# --- Envoyer et confirmer ---
+
+fn _just_asked(user) = match _check_of(user)
+  Some(check) -> check.created_at > core.from_now(-60)
+  None -> false
+end
+
+## Envoie un nouveau lien, qui remplace le précédent. Un envoi raté ne laisse rien :
+## la personne peut recommencer aussitôt.
+fn send_link(mailer user)
+  if is_verified(user) then return core.conflict("cette adresse est déjà vérifiée")
+  if _just_asked(user) then return Err({status: 429 error: "un lien vient d'être envoyé : attendez une minute"})
+  check = db.transaction(fn()
+    forget_check(user)?
+    db.insert(checks {user_id: user.id email: user.email expires_at: core.from_now(link_lifetime)})
+  end)?
+  words = _words(user)
+  deliver = mailer.deliver
+  sent = deliver({
+    to: user.email
+    subject: words.verify_subject
+    text: "{words.verify}\n\n{mailer.site_url}/verify-email/{check.token}"
+  })
+  match sent
+    Ok(_) -> Ok(check)
+    Err(_) -> do
+      forget_check(user)?
+      Err({status: 502 error: "l'e-mail n'a pas pu être envoyé"})
+    end
+  end
+end
+
+## La vérification que désigne un lien encore valable : `Ok(ligne)`, 404 ou 410.
+fn pending_check(token)
+  if not core.is_public_id(token) then return core.missing("lien")
+  match checks |> where(:token lower(token)) |> db.first
+    Some(check) -> if check.expires_at > core.from_now(0)
+      then Ok(check)
+      else Err({status: 410 error: "ce lien a expiré : demandez-en un nouveau"})
+    None -> core.missing("lien")
+  end
+end
+
+## Confirme l'adresse. Avoir le lien suffit : il n'a été envoyé qu'à elle.
+fn confirm_email(token) = db.update(checks pending_check(token)?.id {verified: true})
+
+## Envoie le lien de nouveau mot de passe que FACILE a préparé : `link` est {url user}.
+fn send_reset(mailer link)
+  words = _words(link.user)
+  deliver = mailer.deliver
+  deliver({to: link.user.email subject: words.reset_subject text: "{words.reset}\n\n{link.url}"})
+end

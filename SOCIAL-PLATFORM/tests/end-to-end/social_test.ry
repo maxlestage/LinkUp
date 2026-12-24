@@ -1,0 +1,169 @@
+# Les parcours essentiels, à travers l'API, comme un client les vit.
+
+# Connecte une personne et donne son identifiant de profil.
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  edited = client.patch("/api/v1/profiles/me" {json: {handle: name}})
+  assert_eq(edited.status 200)
+  name
+end
+
+fn publish(fields)
+  made = client.post("/api/v1/posts" {json: fields})
+  assert_eq(made.status 201)
+  made.json.id
+end
+
+fn bodies(path)
+  found = client.get(path)
+  assert_eq(found.status 200)
+  found.json.items.map(fn(post) = post.body)
+end
+
+test "la page d'accueil et le bilan de santé répondent"
+  assert_eq(client.get("/").status 200)
+  assert_eq(client.get("/health").status 200)
+end
+
+test "sans connexion, écrire est refusé"
+  assert_eq(client.post("/api/v1/posts" {json: {body: "Bonjour"}}).status 401)
+  assert_eq(client.get("/api/v1/profiles/me").status 401)
+  assert_eq(client.get("/api/v1/feed/following").status 401)
+end
+
+test "un profil se personnalise, et un identifiant ne se prend pas deux fois"
+  enter("ada")
+  edited = client.patch("/api/v1/profiles/me" {json: {display_name: "Ada L." bio: "Des nombres"}})
+  assert_eq(edited.json.display_name "Ada L.")
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {verified: true}}).status 422)
+  client.login({email: "grace@example.com" name: "grace"})
+  taken = client.patch("/api/v1/profiles/me" {json: {handle: "ada"}})
+  assert(taken.status >= 400 and taken.status < 500 "l'identifiant est pris")
+end
+
+test "publier, lire, modifier, supprimer"
+  enter("ada")
+  id = publish({body: "Bonjour #Rythme"})
+  shown = client.get("/api/v1/posts/{id}")
+  assert_eq(shown.json.body "Bonjour #Rythme")
+  assert_eq(shown.json.hashtags ["rythme"])
+  assert_eq(client.patch("/api/v1/posts/{id}" {json: {body: "Bonsoir"}}).json.body "Bonsoir")
+  enter("grace")
+  assert_eq(client.patch("/api/v1/posts/{id}" {json: {body: "volé"}}).status 404)
+  assert_eq(client.delete("/api/v1/posts/{id}").status 404)
+  enter("ada")
+  assert_eq(client.delete("/api/v1/posts/{id}").status 204)
+  assert_eq(client.get("/api/v1/posts/{id}").status 404)
+end
+
+test "une publication vide est refusée, et rien n'est gardé"
+  enter("ada")
+  assert_eq(client.post("/api/v1/posts" {json: {body: "   "}}).status 422)
+  assert_eq(bodies("/api/v1/feed/chronological") [])
+end
+
+test "chaque audience ne montre la publication qu'aux personnes prévues"
+  enter("ada")
+  publish({body: "publique"})
+  publish({body: "abonnés" audience: "followers"})
+  publish({body: "privée" audience: "private"})
+  publish({body: "brouillon" draft: true})
+  publish({body: "future" publish_at: "2999-01-01T00:00:00Z"})
+  enter("grace")
+  assert_eq(bodies("/api/v1/profiles/ada/posts") ["publique"])
+  assert_eq(client.put("/api/v1/relationships/ada/follow").json.following true)
+  assert_eq(bodies("/api/v1/profiles/ada/posts") ["abonnés" "publique"])
+  assert_eq(bodies("/api/v1/feed/following") ["abonnés" "publique"])
+  client.logout()
+  assert_eq(bodies("/api/v1/feed/chronological") ["publique"])
+end
+
+test "un profil privé accepte ses abonnés avant de se montrer"
+  enter("ada")
+  client.patch("/api/v1/profiles/me" {json: {private: true}})
+  publish({body: "entre nous"})
+  enter("grace")
+  assert_eq(client.put("/api/v1/relationships/ada/follow").json.requested true)
+  assert_eq(bodies("/api/v1/profiles/ada/posts") [])
+  enter("ada")
+  assert_eq(client.put("/api/v1/relationships/grace/follower").status 200)
+  enter("grace")
+  assert_eq(bodies("/api/v1/profiles/ada/posts") ["entre nous"])
+end
+
+test "l'amitié demande l'accord des deux"
+  enter("ada")
+  publish({body: "aux amis" audience: "friends"})
+  enter("grace")
+  assert_eq(client.put("/api/v1/relationships/ada/friend").json.friends false)
+  assert_eq(bodies("/api/v1/feed/friends") [])
+  enter("ada")
+  assert_eq(client.put("/api/v1/relationships/grace/friend").json.friends true)
+  enter("grace")
+  assert_eq(bodies("/api/v1/feed/friends") ["aux amis"])
+end
+
+test "un blocage cache chacun à l'autre, et se lève"
+  enter("ada")
+  publish({body: "bonjour"})
+  enter("grace")
+  client.put("/api/v1/relationships/ada/follow")
+  enter("ada")
+  assert_eq(client.put("/api/v1/relationships/grace/block").status 200)
+  enter("grace")
+  assert_eq(client.get("/api/v1/profiles/ada").status 404)
+  assert_eq(bodies("/api/v1/feed/chronological") [])
+  assert_eq(client.put("/api/v1/relationships/ada/follow").status 404)
+  enter("ada")
+  assert_eq(client.delete("/api/v1/relationships/grace/block").status 204)
+  enter("grace")
+  assert_eq(client.get("/api/v1/profiles/ada").status 200)
+end
+
+test "réagir, commenter et partager préviennent l'auteur"
+  enter("ada")
+  id = publish({body: "bonjour"})
+  enter("grace")
+  client.put("/api/v1/posts/{id}/reaction" {json: {kind: "like"}})
+  changed = client.put("/api/v1/posts/{id}/reaction" {json: {kind: "love"}})
+  assert_eq(changed.json.reactions {love: 1})
+  assert_eq(client.put("/api/v1/posts/{id}/reaction" {json: {kind: "inconnue"}}).status 422)
+  assert_eq(client.post("/api/v1/posts/{id}/comments" {json: {body: "bravo"}}).status 201)
+  assert_eq(client.put("/api/v1/posts/{id}/share").status 200)
+  listed = client.get("/api/v1/posts/{id}/comments").json.items
+  assert_eq(listed.map(fn(comment) = comment.body) ["bravo"])
+  enter("ada")
+  told = client.get("/api/v1/notifications").json
+  assert_eq(told.items.map(fn(notice) = notice.kind) ["share" "comment" "reaction"])
+  assert_eq(told.unseen 3)
+  assert_eq(client.put("/api/v1/notifications/seen").status 204)
+  assert_eq(client.get("/api/v1/notifications").json.unseen 0)
+end
+
+test "l'auteur peut fermer les commentaires et le partage"
+  enter("ada")
+  id = publish({body: "sans réponse" comments_allowed: false sharing_allowed: false})
+  enter("grace")
+  assert_eq(client.post("/api/v1/posts/{id}/comments" {json: {body: "si"}}).status 403)
+  assert_eq(client.put("/api/v1/posts/{id}/share").status 403)
+  assert_eq(client.post("/api/v1/posts" {json: {body: "je cite" quote: id}}).status 403)
+end
+
+test "un fil se lit page par page, sans trou ni doublon"
+  enter("ada")
+  for n in 1..5 do publish({body: "n{n}"}) end
+  first = client.get("/api/v1/feed/chronological?limit=2").json
+  assert_eq(first.items.map(fn(post) = post.body) ["n5" "n4"])
+  second = client.get("/api/v1/feed/chronological?limit=2&cursor={first.next}").json
+  assert_eq(second.items.map(fn(post) = post.body) ["n3" "n2"])
+  third = client.get("/api/v1/feed/chronological?limit=2&cursor={second.next}").json
+  assert_eq(third.items.map(fn(post) = post.body) ["n1"])
+end
+
+test "un hashtag rassemble ses publications"
+  enter("ada")
+  publish({body: "vive le #Rythme"})
+  publish({body: "autre chose"})
+  assert_eq(bodies("/api/v1/feed/tags/rythme") ["vive le #Rythme"])
+  assert_eq(bodies("/api/v1/feed/tags/absent") [])
+end

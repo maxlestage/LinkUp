@@ -1,0 +1,145 @@
+# Les tableaux d'inspiration du site. Une épingle montre la publication d'origine :
+# si elle disparaît ou devient privée, l'épingle ne se montre plus.
+
+use kit
+use ../../interfaces/components/components
+use ../../interfaces/navigation/navigation
+use ../../crates/api/library
+use ../../crates/pins/pins
+use ../../crates/profiles/profiles
+use ../../crates/relationships/relationships
+
+fn _path(req) = "/boards/{req.params.id}"
+
+# --- La liste ---
+
+fn _new_form(t) = form({class: "stack" method: "post" action: "/boards"} [
+  components.text_input(t.name {name: "name" required: true maxlength: 80})
+  components.text_area(t.about {name: "about" rows: 2 maxlength: 500} "")
+  components.text_input(t.category {name: "category" maxlength: 40})
+  components.tick(t.private_board "private" false)
+  button(t.new_board)
+])
+
+fn _board_line(board) = li([
+  a({href: "/boards/{board.id}"} board.name)
+  span({class: "muted"} " ({board.pins})")
+])
+
+fn _boards(req context)
+  found = library.list_boards(req)?
+  t = context.t
+  Ok(navigation.layout(context t.boards [
+    components.foldable(t.new_board _new_form(t))
+    components.nothing(t found.items)
+    ul({class: "plain"} found.items.map(_board_line))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_boards(req) = kit.shown(req _boards)
+
+fn _created(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  pins.create(me {
+    name: kit.written(given "name")
+    about: kit.written(given "about")
+    category: kit.written(given "category")
+    private: kit.ticked(given "private")
+  })
+end
+
+fn create_board(req) = match _created(req)
+  Ok(board) -> redirect("/boards/{board.public_id}")
+  Err(refusal) -> kit.refused(kit.of_request(req) refusal)
+end
+
+# --- Un tableau ---
+
+fn _pinned_post(t post) = [
+  p(components.person_link(post.author))
+  div({class: "media"} post.media.map(components.media_view))
+  p({class: "written"} post.body)
+  p(a({href: "/posts/{post.id}"} t.post))
+]
+
+fn _pin(t path fills pin) = article({class: "card post"} [
+  match pin.post
+    None -> p(a({href: pin.link rel: "noopener nofollow ugc"} pin.link))
+    post -> _pinned_post(t post)
+  end
+  (if pin.note == "" then () else p({class: "written muted"} pin.note))
+  (if fills then components.post_button("{path}/items/{pin.id}/delete" t.unpin) else ())
+])
+
+fn _link_form(t path) = form({class: "stack" method: "post" action: "{path}/items"} [
+  components.text_input(t.web_link {name: "link" type: "url" required: true maxlength: 2000})
+  components.text_input(t.note {name: "note" maxlength: 500})
+  button(t.add)
+])
+
+fn _owner_forms(t path) = div({class: "stack"} [
+  form({class: "stack" method: "post" action: "{path}/members"} [
+    components.text_input(t.share_board {name: "handle" required: true maxlength: 31})
+    button(t.share)
+  ])
+  components.post_button("{path}/delete" t.delete_board)
+])
+
+fn _board(req context)
+  t = context.t
+  board = pins.seen(context.viewer req.params.id)?
+  found = library.read_board(req)?
+  path = _path(req)
+  fills = match context.viewer
+    Some(me) -> pins.can_fill(me board)
+    None -> false
+  end
+  owns = match context.viewer
+    Some(me) -> board.owner_id == me.id
+    None -> false
+  end
+  Ok(navigation.layout(context board.name [
+    (if found.board.about == "" then () else p({class: "written"} found.board.about))
+    (if fills then components.foldable(t.web_link _link_form(t path)) else ())
+    (if owns then components.foldable(t.settings _owner_forms(t path)) else ())
+    components.nothing(t found.items)
+    found.items.map(fn(pin) = _pin(t path fills pin))
+    components.older(t found.next {})
+  ] 200))
+end
+
+fn show_board(req) = kit.shown(req _board)
+
+fn _link_added(req)
+  me = profiles.mine(req)?
+  given = req.form()
+  pins.pin(me req.params.id {link: kit.written(given "link") note: kit.written(given "note")})
+end
+
+fn add_link(req) = kit.finish(req _link_added(req) _path(req))
+
+fn _shared(req)
+  me = profiles.mine(req)?
+  board = pins.owned(me req.params.id)?
+  handle = trim(replace(kit.written(req.form() "handle") "@" ""))
+  pins.share_with(board relationships.target(me handle)?)
+end
+
+fn share_board(req) = kit.finish(req _shared(req) _path(req))
+
+fn remove_pin(req) = kit.finish(req library.remove_pin(req) _path(req))
+
+fn delete_board(req) = kit.finish(req library.delete_board(req) "/boards")
+
+# --- Les routes ---
+
+fn routes(application) = application
+  |> on_get("/boards" show_boards)
+  |> on_post("/boards" create_board)
+  |> on_get("/boards/:id" show_board)
+  |> on_post("/boards/:id/items" add_link)
+  |> on_post("/boards/:id/items/:pin/delete" remove_pin)
+  |> on_post("/boards/:id/members" share_board)
+  |> on_post("/boards/:id/delete" delete_board)

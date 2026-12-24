@@ -1,0 +1,117 @@
+# social-relationships : abonnements, amitiés et blocages entre profils.
+
+use ../core/core
+use ../profiles/profiles
+
+## Un abonnement attend l'accord (`accepted: false`) quand le profil suivi est privé.
+follows = model("follows" {
+  follower: belongs_to("profiles" {on_delete: :cascade})
+  followed: belongs_to("profiles" {on_delete: :cascade})
+  accepted: field(:bool {default: true})
+} {unique: [[:follower :followed]]})
+
+## Une amitié est demandée par l'un et acceptée par l'autre.
+friendships = model("friendships" {
+  asker: belongs_to("profiles" {on_delete: :cascade})
+  asked: belongs_to("profiles" {on_delete: :cascade})
+  accepted: field(:bool {default: false})
+} {unique: [[:asker :asked]]})
+
+blocks = model("blocks" {
+  blocker: belongs_to("profiles" {on_delete: :cascade})
+  blocked: belongs_to("profiles" {on_delete: :cascade})
+} {unique: [[:blocker :blocked]]})
+
+# --- Les requêtes ---
+
+fn _follow(from to) = follows |> where(:follower_id from.id) |> where(:followed_id to.id)
+
+fn _friendship(a b) = friendships |> where_any([
+  [[:asker_id a.id] [:asked_id b.id]]
+  [[:asker_id b.id] [:asked_id a.id]]
+])
+
+fn _block(from to) = blocks |> where(:blocker_id from.id) |> where(:blocked_id to.id)
+
+## `from` est-il abonné à `to`, avec son accord ?
+fn is_following(from to) = db.exists(_follow(from to) |> where(:accepted true))
+
+fn are_friends(a b) = db.exists(_friendship(a b) |> where(:accepted true))
+
+## Un blocage vaut dans les deux sens : aucun des deux ne voit l'autre.
+fn blocked_between(a b) = db.exists(_block(a b)) or db.exists(_block(b a))
+
+## Les id internes des profils que `profile` suit.
+fn followed_ids(profile) = follows
+  |> where(:follower_id profile.id)
+  |> where(:accepted true)
+  |> db.all
+  |> map(fn(link) = link.followed_id)
+
+## Les id internes des amis de `profile`.
+fn friend_ids(profile) = friendships
+  |> where_any([[:asker_id profile.id] [:asked_id profile.id]])
+  |> where(:accepted true)
+  |> db.all
+  |> map(fn(link) = if link.asker_id == profile.id then link.asked_id else link.asker_id)
+
+## Les id internes des profils bloqués par `profile`, ou qui le bloquent.
+fn hidden_ids(profile) = blocks
+  |> where_any([[:blocker_id profile.id] [:blocked_id profile.id]])
+  |> db.all
+  |> map(fn(link) = if link.blocker_id == profile.id then link.blocked_id else link.blocker_id)
+
+# --- Les actions ---
+
+## Le profil visé par une action de `me`. Un blocage se présente comme une
+## absence (404) : la personne bloquée n'apprend pas qu'elle l'est.
+fn target(me handle)
+  other = profiles.by_handle(handle)?
+  if other.id == me.id then return Err({status: 422 error: "cette action ne s'applique pas à votre propre profil"})
+  if blocked_between(me other) then core.missing("profil") else Ok(other)
+end
+
+## S'abonner. Recommencer ne change rien.
+fn follow(me other) = match _follow(me other) |> db.first
+  Some(link) -> Ok(link)
+  None -> db.insert(follows {follower_id: me.id followed_id: other.id accepted: not other.private})
+end
+
+fn unfollow(me other) = db.delete_where(_follow(me other))
+
+## Accepter la demande d'abonnement de `other` à mon profil privé.
+fn accept_follower(me other) = match _follow(other me) |> db.first
+  Some(link) -> db.update(follows link.id {accepted: true})
+  None -> core.missing("demande d'abonnement")
+end
+
+## Demander une amitié. Quand l'autre l'a déjà demandée, la demande vaut accord.
+fn befriend(me other) = match _friendship(me other) |> db.first
+  Some(link) -> if link.asked_id == me.id and not link.accepted
+    then db.update(friendships link.id {accepted: true})
+    else Ok(link)
+  None -> db.insert(friendships {asker_id: me.id asked_id: other.id})
+end
+
+## Refuser une demande, l'annuler, ou mettre fin à une amitié.
+fn unfriend(me other) = db.delete_where(_friendship(me other))
+
+## Bloquer met fin aux abonnements et à l'amitié, dans une seule transaction.
+fn block(me other) = db.transaction(fn()
+  db.delete_where(_follow(me other))
+  db.delete_where(_follow(other me))
+  db.delete_where(_friendship(me other))
+  match _block(me other) |> db.first
+    Some(link) -> Ok(link)
+    None -> db.insert(blocks {blocker_id: me.id blocked_id: other.id})
+  end
+end)
+
+fn unblock(me other) = db.delete_where(_block(me other))
+
+## Ce que `me` est pour `other`, montré sur la page d'un profil.
+fn between(me other) = {
+  following: is_following(me other)
+  followed_by: is_following(other me)
+  friends: are_friends(me other)
+}

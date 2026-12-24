@@ -1,0 +1,54 @@
+# social-reactions : réactions, enregistrements et repartages d'une publication.
+
+use ../core/core
+
+kinds = ["like" "love" "laugh" "wow" "sad" "support"]
+
+## Une personne a une seule réaction par publication : la changer remplace la première.
+rows = model("reactions" {
+  post: belongs_to("posts" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+  kind: field(:text {required: true one_of: kinds})
+} {unique: [[:post :profile]]})
+
+## Les publications gardées pour plus tard : visibles de leur propriétaire seulement.
+saved = model("saved_posts" {
+  post: belongs_to("posts" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+} {unique: [[:post :profile]]})
+
+shares = model("shares" {
+  post: belongs_to("posts" {on_delete: :cascade})
+  profile: belongs_to("profiles" {on_delete: :cascade})
+} {unique: [[:post :profile]]})
+
+fn _of(table me post) = table |> where(:post_id post.id) |> where(:profile_id me.id)
+
+fn react(me post kind) = match _of(rows me post) |> db.first
+  Some(reaction) -> db.update(rows reaction.id {kind: kind})
+  None -> db.insert(rows {post_id: post.id profile_id: me.id kind: kind})
+end
+
+fn unreact(me post) = db.delete_where(_of(rows me post))
+
+## Ajoute une ligne à `table` pour cette personne, une seule fois.
+fn _once(table me post) = match _of(table me post) |> db.first
+  Some(link) -> Ok(link)
+  None -> db.insert(table {post_id: post.id profile_id: me.id})
+end
+
+fn keep(me post) = _once(saved me post)
+
+fn unkeep(me post) = db.delete_where(_of(saved me post))
+
+fn share(me post) = if post.sharing_allowed
+  then _once(shares me post)
+  else core.forbidden("l'auteur n'autorise pas le partage")
+
+fn unshare(me post) = db.delete_where(_of(shares me post))
+
+## Les compteurs montrés sous une publication.
+fn counts(post) = {
+  reactions: from_entries(entries(db.count_by(rows |> where(:post_id post.id) :kind)))
+  shares: db.count(shares |> where(:post_id post.id))
+}

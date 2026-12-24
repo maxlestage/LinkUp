@@ -1,0 +1,73 @@
+# Vérifier son adresse et récupérer son compte, avec un fournisseur d'e-mails de test.
+
+use ../../platform
+use ../../crates/identity/identity
+
+site = platform.build(None Some({
+  site_url: "https://social.example.com"
+  deliver: fn(message) = Ok(message)
+}))
+
+silent = platform.build(None Some({
+  site_url: "https://social.example.com"
+  deliver: fn(message) = Err("pas de réseau")
+}))
+
+fn enter(application) = client.login(application {email: "ada@example.com" name: "Ada"})
+
+fn state_in(application) = client.get(application "/api/v1/identity").json.state
+
+fn last_check() = unwrap(identity.checks |> db.first)
+
+test "l'adresse se vérifie avec le lien, puis le bouton"
+  enter(site)
+  assert_eq(state_in(site) "unverified")
+  assert_eq(client.post(site "/settings/email").status 303)
+  assert(contains(client.get(site "/settings/email").body "Un lien a été envoyé") "la page le dit")
+  path = "/verify-email/{last_check().token}"
+  assert_eq(client.get(site path).status 200)
+  assert_eq(state_in(site) "sent")
+  assert_eq(client.post(site path).status 303)
+  assert_eq(state_in(site) "verified")
+  assert(contains(client.get(site "/settings/email").body "Adresse vérifiée") "la page le dit")
+  assert_eq(client.post(site "/settings/email").status 409)
+end
+
+test "l'adresse se vérifie aussi par l'API"
+  enter(site)
+  assert_eq(client.post(site "/api/v1/identity/verification").status 202)
+  assert_eq(client.post(site "/api/v1/identity/verification").status 429)
+  assert_eq(client.put(site "/api/v1/identity/verification" {json: {token: "inconnu"}}).status 404)
+  assert_eq(client.put(site "/api/v1/identity/verification" {json: {token: last_check().token}}).status 200)
+  assert_eq(state_in(site) "verified")
+end
+
+test "un lien expiré ne vérifie rien"
+  enter(site)
+  client.post(site "/settings/email")
+  check = last_check()
+  assert(is_ok(db.update(identity.checks check.id {expires_at: "2000-01-01T00:00:00Z"})) "le lien vieillit")
+  assert_eq(client.post(site "/verify-email/{check.token}").status 410)
+  assert_eq(state_in(site) "unverified")
+end
+
+test "un envoi raté se recommence aussitôt"
+  enter(silent)
+  assert_eq(client.post(silent "/api/v1/identity/verification").status 502)
+  assert_eq(client.post(silent "/api/v1/identity/verification").status 502)
+  assert_eq(state_in(silent) "unverified")
+end
+
+test "sans fournisseur d'e-mails, le site le dit"
+  client.login({email: "ada@example.com" name: "Ada"})
+  assert_eq(client.get("/settings/email").status 200)
+  assert_eq(client.post("/api/v1/identity/verification").status 503)
+end
+
+test "le lien de récupération part à l'adresse du compte"
+  user = enter(site)
+  mailer = {site_url: "https://social.example.com" deliver: fn(message) = Ok(message)}
+  message = unwrap(identity.send_reset(mailer {url: "https://social.example.com/reset-password?token=x" user: user}))
+  assert_eq(message.to "ada@example.com")
+  assert(contains(message.text "https://social.example.com/reset-password?token=x") "le lien est dans le message")
+end

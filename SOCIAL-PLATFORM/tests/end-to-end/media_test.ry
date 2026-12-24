@@ -1,0 +1,108 @@
+# Les parcours des photos et des vidéos : envoyer, publier, voir, effacer.
+
+fn enter(name)
+  client.login({email: "{name}@example.com" name: name})
+  assert_eq(client.patch("/api/v1/profiles/me" {json: {handle: name}}).status 200)
+  name
+end
+
+# Une vraie image PNG d'un point, sans métadonnées.
+small_png = [
+  137 80 78 71 13 10 26 10
+  0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137
+  0 0 0 10 73 68 65 84 120 156 99 0 1 0 0 5 0 1 13 10 45 180
+  0 0 0 0 73 69 78 68 174 66 96 130
+]
+
+fn send(filename content_type octets) = client.post("/api/v1/media" {multipart: {
+  alt: "une description"
+  file: {filename: filename content_type: content_type body: octets}
+}})
+
+fn sent(filename content_type octets)
+  response = send(filename content_type octets)
+  assert_eq(response.status 201)
+  response.json.id
+end
+
+test "publier une vidéo, que les autres peuvent lire"
+  enter("ada")
+  octets = [0 0 0 24 102 116 121 112]
+  id = sent("film.mp4" "video/mp4" octets)
+  made = client.post("/api/v1/posts" {json: {kind: "short_video" media: [id]}})
+  assert_eq(made.status 201)
+  assert_eq(made.json.media.map(fn(item) = item.kind) ["video"])
+  enter("grace")
+  watched = client.get("/api/v1/feed/videos").json.items[0].media[0]
+  assert_eq(watched.alt "une description")
+  read = client.get(watched.url)
+  assert_eq(read.status 200)
+  assert_eq(read.headers["content-type"] "video/mp4")
+  assert_eq(read.bytes() octets)
+end
+
+test "un média suit la visibilité de sa publication"
+  enter("ada")
+  id = sent("photo.png" "image/png" small_png)
+  enter("grace")
+  assert_eq(client.get("/api/v1/media/{id}").status 404)
+  assert_eq(client.post("/api/v1/posts" {json: {kind: "photo" media: [id]}}).status 404)
+  enter("ada")
+  made = client.post("/api/v1/posts" {json: {kind: "photo" media: [id] audience: "private"}})
+  assert_eq(made.status 201)
+  assert_eq(client.get("/api/v1/media/{id}").status 200)
+  enter("grace")
+  assert_eq(client.get("/api/v1/media/{id}").status 404)
+end
+
+test "un média refusé, absent ou mal assorti ne se publie pas"
+  enter("ada")
+  assert_eq(send("dessin.svg" "image/svg+xml" [60 115 118 103]).status 415)
+  assert_eq(client.post("/api/v1/posts" {json: {kind: "short_video" media: []}}).status 422)
+  id = sent("photo.png" "image/png" small_png)
+  assert_eq(client.post("/api/v1/posts" {json: {kind: "short_video" media: [id]}}).status 422)
+  assert_eq(client.post("/api/v1/posts" {json: {kind: "photo" media: [id]}}).status 201)
+  assert_eq(client.post("/api/v1/posts" {json: {kind: "photo" media: [id]}}).status 409)
+  client.logout()
+  assert_eq(send("photo.png" "image/png" small_png).status 401)
+end
+
+test "supprimer une publication supprime ses médias"
+  enter("ada")
+  id = sent("photo.png" "image/png" small_png)
+  post = client.post("/api/v1/posts" {json: {kind: "photo" media: [id]}}).json.id
+  assert_eq(client.patch("/api/v1/posts/{post}" {json: {kind: "text"}}).status 422)
+  assert_eq(client.delete("/api/v1/posts/{post}").status 204)
+  assert_eq(client.get("/api/v1/media/{id}").status 404)
+end
+
+test "une photo est servie sans ses métadonnées"
+  enter("ada")
+  note = [0 0 0 3 116 69 88 116 71 80 83 0 0 0 0]
+  noted = flatten([slice(small_png 0 33) note slice(small_png 33 len(small_png))])
+  id = sent("photo.png" "image/png" noted)
+  read = client.get("/api/v1/media/{id}")
+  assert_eq(read.status 200)
+  assert_eq(read.headers["content-type"] "image/png")
+  assert_eq(read.bytes() small_png)
+end
+
+test "un fichier qui n'est pas l'image annoncée est refusé"
+  enter("ada")
+  assert_eq(send("photo.png" "image/png" [1 2 3]).status 422)
+  assert_eq(send("photo.jpg" "image/jpeg" small_png).status 422)
+end
+
+test "une vidéo qui dit où elle a été filmée est refusée"
+  enter("ada")
+  located = flatten([[0 0 0 30 169] bytes("xyz") [0 18 21 199] bytes("+48.8577+002.295/")])
+  assert_eq(send("film.mp4" "video/mp4" located).status 422)
+end
+
+test "supprimer un commentaire"
+  enter("ada")
+  post = client.post("/api/v1/posts" {json: {body: "bonjour"}}).json.id
+  comment = client.post("/api/v1/posts/{post}/comments" {json: {body: "oups"}}).json.id
+  assert_eq(client.delete("/api/v1/posts/{post}/comments/{comment}").status 204)
+  assert_eq(client.get("/api/v1/posts/{post}/comments").json.items [])
+end
